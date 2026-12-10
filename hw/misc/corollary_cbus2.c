@@ -32,12 +32,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(CorollaryCbus2State, COROLLARY_CBUS2)
 struct CorollaryCbus2State {
     ISADevice parent_obj;
     MemoryRegion rrd_rom;
+    MemoryRegion rrd_rom_sys;
     MemoryRegion rrd_hi;
     MemoryRegion csr_mmio;
     MemoryRegion ioapic_proxy;
     MemoryRegion cpuid_io;
     uint32_t csr_regs[CBUS2_MAX_CPUS][0x400]; /* 4 KiB shadow per CPU */
     uint8_t intr_pending[CBUS2_MAX_CPUS][256]; /* §4.2.35 Interrupt Pending bits */
+    bool bridge_inited;
+    bool ap_started[CBUS2_MAX_CPUS];
+    bool lapic_inited[CBUS2_MAX_CPUS];
+    uint8_t irq_vec[16];
     uint8_t num_cpus;
 };
 
@@ -160,14 +165,10 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
 
     /* Initialize each CPU's LAPIC on its first CSR write so bridged IOAPIC IRQs
      * and IPIs are accepted by both BSP and APs (and mask LVT0 ExtINT). */
-    static bool bridge_inited = false;
-    static bool ap_started[CBUS2_MAX_CPUS];
-    static bool lapic_inited[CBUS2_MAX_CPUS];
-    static uint8_t irq_vec[16];
     if (current_cpu && current_cpu->as) {
         unsigned cur = current_cpu->cpu_index;
-        if (cur < CBUS2_MAX_CPUS && !lapic_inited[cur]) {
-            lapic_inited[cur] = true;
+        if (cur < CBUS2_MAX_CPUS && !s->lapic_inited[cur]) {
+            s->lapic_inited[cur] = true;
             address_space_stl_le(current_cpu->as, 0xFEE000F0ULL, 0x000001FFU,
                                  MEMTXATTRS_UNSPECIFIED, NULL);
             address_space_stl_le(current_cpu->as, 0xFEE000E0ULL, 0xFFFFFFFFU,
@@ -180,7 +181,7 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
         }
     }
     if (cpu_idx == 0 && off == 0x0800 && val == 0 && current_cpu && current_cpu->as) {
-        bridge_inited = true;
+        s->bridge_inited = true;
         address_space_stl_le(current_cpu->as, 0xFEE00350ULL, 0x00010700U,
                              MEMTXATTRS_UNSPECIFIED, NULL);
     }
@@ -188,10 +189,10 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
     /* Cbus2StartupAp: after bridge init, HALCBUS.DLL writes cpu=N off=0x0000 val=0
      * after setting 40:67h warm-reset vector. Deliver a real LAPIC SIPI to wake
      * AP cpu_idx (1, 2, 3...) straight into HALCBUS.DLL's real-mode trampoline! */
-    if (bridge_inited && cpu_idx >= 1 && cpu_idx < s->num_cpus &&
-        off == 0x0000 && val == 0 && !ap_started[cpu_idx] &&
+    if (s->bridge_inited && cpu_idx >= 1 && cpu_idx < s->num_cpus &&
+        off == 0x0000 && val == 0 && !s->ap_started[cpu_idx] &&
         current_cpu && current_cpu->as) {
-        ap_started[cpu_idx] = true;
+        s->ap_started[cpu_idx] = true;
         uint16_t warm_ip = address_space_lduw_le(&address_space_memory, 0x0467ULL,
                                                  MEMTXATTRS_UNSPECIFIED, NULL);
         uint16_t warm_cs = address_space_lduw_le(&address_space_memory, 0x0469ULL,
@@ -209,23 +210,42 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
                             MEMTXATTRS_UNSPECIFIED, jmp_far, 5);
         fprintf(stderr, "[cbus2] Cbus2StartupAp cpu=%u -> 40:67h=%04x:%04x (phys=0x%05x, SIPI=0x9E)\n",
                 cpu_idx, warm_cs, warm_ip, phys);
+        /* Send canonical INIT + SIPI sequence so APs parked in CLI;HLT by
+         * BIOS POST (e.g. SeaBIOS) enter wait-for-SIPI before jumping to 9E00:0000. */
+        address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
+                             (uint32_t)cpu_idx << 24, MEMTXATTRS_UNSPECIFIED, NULL);
+        address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
+                             0x00004500U, MEMTXATTRS_UNSPECIFIED, NULL);
         address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
                              (uint32_t)cpu_idx << 24, MEMTXATTRS_UNSPECIFIED, NULL);
         address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
                              0x0000469EU, MEMTXATTRS_UNSPECIFIED, NULL);
     }
 
-    /* C-Bus II CBC Hardware Interrupt Map (spec §4.2.30: 0x0600..0x0678, 16 IRQs x 8 bytes) -> IOAPIC */
-    if (cpu_idx == 0 && off >= 0x0600 && off < 0x0680 && (off & 7) == 0) {
+    /* C-Bus II CBC Hardware Interrupt Map (spec §4.2.30: 0x0600..0x0678, 16 IRQs x 8 bytes) -> IOAPIC
+     * Decodes Figure 4-30 Mode bits (10:8):
+     *   0 = disabled (masked), 1 = rising edge, 2 = falling edge,
+     *   5 = high level, 6 = low level (PCI INTx / MCA shared level-triggered). */
+    if (off >= 0x0600 && off < 0x0680 && (off & 7) == 0) {
         uint32_t irq = (off - 0x0600) >> 3;
         uint32_t pin = (irq == 0) ? 2 : irq;
         if (pin < 24) {
             uint32_t vec = (uint32_t)(val & 0xFF);
+            uint32_t mode = (uint32_t)((val >> 8) & 0x07);
             uint32_t dest = current_cpu ? ((uint32_t)current_cpu->cpu_index << 24) : 0;
-            uint32_t redir_lo = (vec >= 0x10) ? vec : 0x00010000U;
-            irq_vec[irq] = (uint8_t)vec;
-            fprintf(stderr, "[cbus2-irq] cur=%u irq=%u(pin=%u) vec=0x%02x val=0x%08x\n",
-                    current_cpu ? current_cpu->cpu_index : 0, irq, pin, vec, (uint32_t)val);
+            uint32_t redir_lo = 0x00010000U; /* masked by default */
+            if (mode != 0 && vec >= 0x10) {
+                redir_lo = vec;
+                if (mode == 5 || mode == 6) {
+                    redir_lo |= 0x00008000U; /* IOAPIC level-triggered */
+                }
+                if (mode == 2 || mode == 6) {
+                    redir_lo |= 0x00002000U; /* IOAPIC active-low polarity */
+                }
+            }
+            s->irq_vec[irq] = (mode != 0) ? (uint8_t)vec : 0;
+            fprintf(stderr, "[cbus2-irq] bridge=%u cur=%u irq=%u(pin=%u) vec=0x%02x mode=%u redir=0x%08x\n",
+                    cpu_idx, current_cpu ? current_cpu->cpu_index : 0, irq, pin, vec, mode, redir_lo);
             address_space_stl_le(&address_space_memory, 0xFEC00000ULL,
                                  0x10U + pin * 2 + 1, MEMTXATTRS_UNSPECIFIED, NULL);
             address_space_stl_le(&address_space_memory, 0xFEC00010ULL,
@@ -242,7 +262,7 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
      * because NT 4.0 runs KeUpdateSystemTime exclusively on CPU 0! */
     if (off >= 0x0800 && off < 0x1000 && (off & 7) == 0 && val == 1 && current_cpu) {
         uint8_t vec = (uint8_t)((off - 0x0800) >> 3);
-        if (irq_vec[8] == vec && vec >= 0x10) {
+        if (s->irq_vec[8] == vec && vec >= 0x10) {
             uint32_t pin = 8;
             uint32_t dest = (uint32_t)current_cpu->cpu_index << 24;
             fprintf(stderr, "[cbus2-retarget] cur=%u irq=8(pin=8) vec=0x%02x\n",
@@ -400,6 +420,15 @@ static const MemoryRegionOps cbus2_ioapic_proxy_ops = {
 static uint64_t cbus2_sig_hi_read(void *opaque, hwaddr addr, unsigned size)
 {
     static const uint8_t sig[16] = "Corollary\0\0\0\0\0\0";
+    CorollaryCbus2State *s = opaque;
+    /* Once the OS HAL (with paging enabled, CR0.PG=1) probes the top-of-4GB
+     * Corollary signature (0xFFFEFFF0), BIOS POST is finished; expose RRD at
+     * 0xE0000 above PAM shadow RAM so stock SeaBIOS boots read RRD cleanly. */
+    if (current_cpu && (X86_CPU(current_cpu)->env.cr[0] & CR0_PG_MASK)) {
+        if (!s->rrd_rom_sys.enabled) {
+            memory_region_set_enabled(&s->rrd_rom_sys, true);
+        }
+    }
     uint64_t v = 0;
     for (unsigned i = 0; i < size && (addr + i) < 16; i++) {
         v |= ((uint64_t)sig[addr + i]) << (i * 8);
@@ -506,6 +535,11 @@ static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
     memory_region_set_readonly(&s->rrd_rom, true);
     memory_region_add_subregion_overlap(isa_address_space(isadev), CBUS2_RRD_PHYS,
                                         &s->rrd_rom, 100);
+    memory_region_init_alias(&s->rrd_rom_sys, OBJECT(dev), "cbus2-rrd-sys",
+                             &s->rrd_rom, 0, CBUS2_RRD_SIZE);
+    memory_region_set_enabled(&s->rrd_rom_sys, false);
+    memory_region_add_subregion_overlap(get_system_memory(), CBUS2_RRD_PHYS,
+                                        &s->rrd_rom_sys, 100);
     /* Expose 16-byte "Corollary" signature at 0xFFFEFFF0 (top-of-4GB ROM shadow)
      * as an MMIO read-only region for HALCBUS.DLL Step 3 scan without overlapping
      * fabiBIOS's LZMA payload or requiring 4 KiB RAM alignment. */
@@ -535,10 +569,26 @@ static const Property corollary_cbus2_properties[] = {
     DEFINE_PROP_UINT8("cpus", CorollaryCbus2State, num_cpus, 2),
 };
 
+static void corollary_cbus2_reset(DeviceState *dev)
+{
+    CorollaryCbus2State *s = COROLLARY_CBUS2(dev);
+
+    memset(s->csr_regs, 0, sizeof(s->csr_regs));
+    memset(s->intr_pending, 0, sizeof(s->intr_pending));
+    s->bridge_inited = false;
+    memset(s->ap_started, 0, sizeof(s->ap_started));
+    memset(s->lapic_inited, 0, sizeof(s->lapic_inited));
+    memset(s->irq_vec, 0, sizeof(s->irq_vec));
+    if (s->rrd_rom_sys.enabled) {
+        memory_region_set_enabled(&s->rrd_rom_sys, false);
+    }
+}
+
 static void corollary_cbus2_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     dc->realize = corollary_cbus2_realize;
+    device_class_set_legacy_reset(dc, corollary_cbus2_reset);
     device_class_set_props(dc, corollary_cbus2_properties);
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
 }
