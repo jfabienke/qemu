@@ -561,6 +561,10 @@ static uint64_t cbus2_cpuid_read(void *opaque, hwaddr addr, unsigned size)
 {
     CorollaryCbus2State *s = opaque;
     CPUState *cs = current_cpu;
+    if (!s->rrd_rom_sys.enabled && cs && (X86_CPU(cs)->env.cr[0] & CR0_PG_MASK)) {
+        memory_region_set_enabled(&s->rrd_rom_sys, true);
+        fprintf(stderr, "[cbus%u] port 0xF1 probe (CR0.PG=1): exposed 0xE0000 RRD ROM\n", s->gen);
+    }
     if (s->gen == 1) {
         if (s->arb_armed) {
             uint8_t id = (s->arb_pos < s->arb_len) ? (s->arb_queue[s->arb_pos] & 0x0FU) : 0U;
