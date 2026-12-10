@@ -1,0 +1,470 @@
+/*
+ * Virtual Silicon: Corollary C-Bus II (SIMPL + RRD) SMP Controller
+ *
+ * Emulates the Corollary C-Bus II ROM Resource Descriptor (RRD) at 0xE0000,
+ * port 0x00F1 CPU ID arbitration register, and per-CPU SIMPL MMIO CSR space
+ * at 0xFE000000 (2x 64 KiB windows) for fabiBIOS ($FAP) and Windows NT 4.0
+ * HALCBUS.DLL verification.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/timer.h"
+#include "hw/isa/isa.h"
+#include "hw/core/qdev-properties.h"
+#include "system/address-spaces.h"
+#include "system/memory.h"
+#include "qapi/error.h"
+#include "qom/object.h"
+#include "cpu.h"
+
+#define TYPE_COROLLARY_CBUS2 "corollary-cbus2"
+OBJECT_DECLARE_SIMPLE_TYPE(CorollaryCbus2State, COROLLARY_CBUS2)
+
+#define CBUS2_RRD_PHYS   0x000E0000ULL
+#define CBUS2_RRD_SIZE   0x8000
+#define CBUS2_MAX_CPUS   8
+#define CBUS2_CSR_PHYS   0xFE000000ULL
+#define CBUS2_CSR_SIZE   (CBUS2_MAX_CPUS * 0x00010000) /* 8 x 64 KiB per-CPU SIMPL CSR windows */
+#define CBUS2_CPU_ID_IO  0x00F1
+
+struct CorollaryCbus2State {
+    ISADevice parent_obj;
+    MemoryRegion rrd_rom;
+    MemoryRegion rrd_hi;
+    MemoryRegion csr_mmio;
+    MemoryRegion ioapic_proxy;
+    MemoryRegion cpuid_io;
+    uint32_t csr_regs[CBUS2_MAX_CPUS][0x400]; /* 4 KiB shadow per CPU */
+    uint8_t num_cpus;
+};
+
+static uint64_t cbus2_csr_read(void *opaque, hwaddr addr, unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    unsigned cpu_idx = (addr >> 16) & (CBUS2_MAX_CPUS - 1);
+    unsigned off = addr & 0xFFFF;
+    uint32_t val = 0;
+
+    if (off == 0x2000) {
+        /* C-Bus II System Timer (spec §4.2.36): free-running monotonic counter */
+        return (uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 100);
+    }
+    if (off == 0x0200 && current_cpu && current_cpu->cpu_index < CBUS2_MAX_CPUS) {
+        /* C-Bus II Task Priority (0x0200) is CPU-private (self-aliased like LAPIC TPR) */
+        val = s->csr_regs[current_cpu->cpu_index][off >> 2];
+    } else if (off < 0x1000) {
+        val = s->csr_regs[cpu_idx][off >> 2];
+    }
+    if (off == 0x0300) {
+        /* CSR_SIMPL_ICR: always report delivery idle (bit 12 = 0) */
+        val &= ~0x1000U;
+    } else if (off == 0x0218 || off == 0x0230) {
+        /* Fault Indication / Interrupt Indication: no active fault/NMI */
+        val = 0;
+    }
+    static int rlog = 0;
+    if (rlog < 50) {
+        rlog++;
+        fprintf(stderr, "[cbus2] RD cpu=%u off=0x%04x sz=%u -> 0x%08x\n", cpu_idx, off, size, val);
+    }
+    return val;
+}
+
+static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    unsigned cpu_idx = (addr >> 16) & (CBUS2_MAX_CPUS - 1);
+    unsigned off = addr & 0xFFFF;
+    static int wlog = 0;
+    if (wlog < 120 && !(off >= 0x0800 && off < 0x1000 && val == 0)) {
+        wlog++;
+        fprintf(stderr, "[cbus2] WR cpu=%u off=0x%04x sz=%u val=0x%08x\n", cpu_idx, off, size, (uint32_t)val);
+    }
+    if (off == 0x0200 && current_cpu && current_cpu->cpu_index < CBUS2_MAX_CPUS) {
+        s->csr_regs[current_cpu->cpu_index][off >> 2] = (uint32_t)val;
+    } else if (off < 0x1000) {
+        s->csr_regs[cpu_idx][off >> 2] = (uint32_t)val;
+    }
+
+    /* Initialize each CPU's LAPIC on its first CSR write so bridged IOAPIC IRQs
+     * and IPIs are accepted by both BSP and APs (and mask LVT0 ExtINT). */
+    static bool bridge_inited = false;
+    static bool ap_started[CBUS2_MAX_CPUS];
+    static bool lapic_inited[CBUS2_MAX_CPUS];
+    static uint8_t irq_vec[16];
+    if (current_cpu && current_cpu->as) {
+        unsigned cur = current_cpu->cpu_index;
+        if (cur < CBUS2_MAX_CPUS && !lapic_inited[cur]) {
+            lapic_inited[cur] = true;
+            address_space_stl_le(current_cpu->as, 0xFEE000F0ULL, 0x000001FFU,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(current_cpu->as, 0xFEE000E0ULL, 0xFFFFFFFFU,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(current_cpu->as, 0xFEE000D0ULL, (1U << cur) << 24,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(current_cpu->as, 0xFEE00350ULL, 0x00010700U,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+    }
+    if (cpu_idx == 0 && off == 0x0800 && val == 0 && current_cpu && current_cpu->as) {
+        bridge_inited = true;
+        address_space_stl_le(current_cpu->as, 0xFEE00350ULL, 0x00010700U,
+                             MEMTXATTRS_UNSPECIFIED, NULL);
+    }
+
+    /* Cbus2StartupAp: after bridge init, HALCBUS.DLL writes cpu=N off=0x0000 val=0
+     * after setting 40:67h warm-reset vector. Deliver a real LAPIC SIPI to wake
+     * AP cpu_idx (1, 2, 3...) straight into HALCBUS.DLL's real-mode trampoline! */
+    if (bridge_inited && cpu_idx >= 1 && cpu_idx < s->num_cpus &&
+        off == 0x0000 && val == 0 && !ap_started[cpu_idx] &&
+        current_cpu && current_cpu->as) {
+        ap_started[cpu_idx] = true;
+        uint16_t warm_ip = address_space_lduw_le(&address_space_memory, 0x0467ULL,
+                                                 MEMTXATTRS_UNSPECIFIED, NULL);
+        uint16_t warm_cs = address_space_lduw_le(&address_space_memory, 0x0469ULL,
+                                                 MEMTXATTRS_UNSPECIFIED, NULL);
+        uint32_t phys = ((uint32_t)warm_cs << 4) + (uint32_t)warm_ip;
+        /* Write a 5-byte real-mode `jmp far warm_cs:warm_ip` trampoline at 0x9E000
+         * (unused conventional RAM just below EBDA — NEVER 0x03000 which is inside HALCBUS.DLL!)
+         * so Intel LAPIC SIPI (vec=0x9E -> 9E00:0000) lands at exact 40:67h offset! */
+        uint8_t jmp_far[5] = {
+            0xEA,
+            (uint8_t)(warm_ip & 0xFF), (uint8_t)(warm_ip >> 8),
+            (uint8_t)(warm_cs & 0xFF), (uint8_t)(warm_cs >> 8),
+        };
+        address_space_write(&address_space_memory, 0x0009E000ULL,
+                            MEMTXATTRS_UNSPECIFIED, jmp_far, 5);
+        fprintf(stderr, "[cbus2] Cbus2StartupAp cpu=%u -> 40:67h=%04x:%04x (phys=0x%05x, SIPI=0x9E)\n",
+                cpu_idx, warm_cs, warm_ip, phys);
+        address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
+                             (uint32_t)cpu_idx << 24, MEMTXATTRS_UNSPECIFIED, NULL);
+        address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
+                             0x0000469EU, MEMTXATTRS_UNSPECIFIED, NULL);
+    }
+
+    /* C-Bus II CBC Hardware Interrupt Map (spec §4.2.30: 0x0600..0x0678, 16 IRQs x 8 bytes) -> IOAPIC */
+    if (cpu_idx == 0 && off >= 0x0600 && off < 0x0680 && (off & 7) == 0) {
+        uint32_t irq = (off - 0x0600) >> 3;
+        uint32_t pin = (irq == 0) ? 2 : irq;
+        if (pin < 24) {
+            uint32_t vec = (uint32_t)(val & 0xFF);
+            uint32_t dest = current_cpu ? ((uint32_t)current_cpu->cpu_index << 24) : 0;
+            uint32_t redir_lo = (vec >= 0x10) ? vec : 0x00010000U;
+            irq_vec[irq] = (uint8_t)vec;
+            fprintf(stderr, "[cbus2-irq] cur=%u irq=%u(pin=%u) vec=0x%02x val=0x%08x\n",
+                    current_cpu ? current_cpu->cpu_index : 0, irq, pin, vec, (uint32_t)val);
+            address_space_stl_le(&address_space_memory, 0xFEC00000ULL,
+                                 0x10U + pin * 2 + 1, MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(&address_space_memory, 0xFEC00010ULL,
+                                 dest, MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(&address_space_memory, 0xFEC00000ULL,
+                                 0x10U + pin * 2, MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(&address_space_memory, 0xFEC00010ULL,
+                                 redir_lo, MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+    }
+
+    /* When an AP enables RTC IRQ 8 (0x0800 + vec*8 = 1) during HalpCalibrateStallExecution,
+     * retarget IOAPIC pin 8 to current_cpu. Do NOT retarget PIT IRQ 0 away from CPU 0
+     * because NT 4.0 runs KeUpdateSystemTime exclusively on CPU 0! */
+    if (off >= 0x0800 && off < 0x1000 && (off & 7) == 0 && val == 1 && current_cpu) {
+        uint8_t vec = (uint8_t)((off - 0x0800) >> 3);
+        if (irq_vec[8] == vec && vec >= 0x10) {
+            uint32_t pin = 8;
+            uint32_t dest = (uint32_t)current_cpu->cpu_index << 24;
+            fprintf(stderr, "[cbus2-retarget] cur=%u irq=8(pin=8) vec=0x%02x\n",
+                    current_cpu->cpu_index, vec);
+            address_space_stl_le(&address_space_memory, 0xFEC00000ULL,
+                                 0x10U + pin * 2 + 1, MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(&address_space_memory, 0xFEC00010ULL,
+                                 dest, MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(&address_space_memory, 0xFEC00000ULL,
+                                 0x10U + pin * 2, MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(&address_space_memory, 0xFEC00010ULL,
+                                 vec, MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+    }
+
+    /* C-Bus II Interrupt Request registers (spec §4.2.34: 0x1000..0x17F8, 8 bytes/vec):
+     * Writing non-zero to CSR[cpu_idx] + 0x1000 + vec*8 delivers vector `vec` to `cpu_idx`. */
+    if (off >= 0x1000 && off < 0x1800 && (off & 7) == 0 && val != 0 &&
+        current_cpu && current_cpu->as) {
+        uint8_t vec = (uint8_t)((off - 0x1000) >> 3);
+        if (vec >= 0x10) {
+            address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
+                                 (uint32_t)cpu_idx << 24, MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
+                                 0x00004000U | vec, MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+    }
+
+    if (off == 0x0200 && current_cpu && current_cpu->as) {
+        /* C-Bus II Task Priority (0x0200) -> mirror to LAPIC TPR (0xFEE00080).
+         * On C-Bus II CBC, software/IPI vectors (0x1F APC, 0x2F DPC, 0xFD IPI)
+         * are auto-EOI and only lower Task Priority (0x0200) in HalEndSystemInterrupt;
+         * mirror a TPR drop to LAPIC EOI so ISR clears and queued IPIs/DPCs deliver! */
+        static uint8_t prev_tpr[CBUS2_MAX_CPUS];
+        unsigned cur = current_cpu->cpu_index;
+        uint8_t new_tpr = (uint8_t)(val & 0xFF);
+        if (cur < CBUS2_MAX_CPUS) {
+            if (new_tpr < prev_tpr[cur]) {
+                address_space_stl_le(current_cpu->as, 0xFEE000B0ULL, 0,
+                                     MEMTXATTRS_UNSPECIFIED, NULL);
+            }
+            prev_tpr[cur] = new_tpr;
+        }
+        address_space_stl_le(current_cpu->as, 0xFEE00080ULL, (uint32_t)new_tpr,
+                             MEMTXATTRS_UNSPECIFIED, NULL);
+    } else if (off == 0x0300) {
+        /* CSR_SIMPL_ICR: if armed with an IPI vector (not 0x88D00 init), signal target CPU */
+        uint8_t vec = (uint8_t)(val & 0xFF);
+        if (vec != 0 && (uint32_t)val != 0x00088D00U) {
+            uint32_t dest_id = (s->csr_regs[cpu_idx][0x0310 >> 2] >> 24) & 0x0F;
+            CPUState *target = qemu_get_cpu(dest_id);
+            if (target) {
+                cpu_interrupt(target, CPU_INTERRUPT_HARD);
+            }
+        }
+    } else if ((off >= 0x0700 && off < 0x0800) || (off >= 0x1800 && off < 0x2000)) {
+        /* CSR_HW_INTR_EOI_BASE (0x0700) / CBC Interrupt Clear (0x1800): mirror to LAPIC EOI */
+        if (off < 0x1000) {
+            s->csr_regs[cpu_idx][off >> 2] = 0;
+        }
+        if (current_cpu && current_cpu->as) {
+            address_space_stl_le(current_cpu->as, 0xFEE000B0ULL, 0,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+    }
+}
+
+static const MemoryRegionOps cbus2_csr_ops = {
+    .read = cbus2_csr_read,
+    .write = cbus2_csr_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+};
+
+static uint64_t cbus2_cpuid_read(void *opaque, hwaddr addr, unsigned size)
+{
+    CPUState *cs = current_cpu;
+    return cs ? (cs->cpu_index & 0x0F) : 0;
+}
+
+static void cbus2_cpuid_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+}
+
+static const MemoryRegionOps cbus2_cpuid_ops = {
+    .read = cbus2_cpuid_read,
+    .write = cbus2_cpuid_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+};
+
+static uint64_t cbus2_ioapic_proxy_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return address_space_ldl_le(&address_space_memory, 0xFEC00000ULL + (addr & 0xFF),
+                                MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static void cbus2_ioapic_proxy_write(void *opaque, hwaddr addr, uint64_t val,
+                                     unsigned size)
+{
+    static uint32_t last_sel = 0;
+    hwaddr off = addr & 0xFF;
+    if (off == 0x00) {
+        /* QEMU i440FX routes PIT IRQ 0 -> IOAPIC pin 2 (reg 0x14/0x15) instead of pin 0 (0x10/0x11) */
+        uint32_t sel = (uint32_t)val;
+        if (sel == 0x10 || sel == 0x11) {
+            sel += 4;
+        }
+        last_sel = sel;
+        address_space_stl_le(&address_space_memory, 0xFEC00000ULL, sel,
+                             MEMTXATTRS_UNSPECIFIED, NULL);
+    } else if (off == 0x10) {
+        uint32_t v = (uint32_t)val;
+        /* Do not route HALCBUS.DLL's pin-0 NMI (vector 0x02) onto PIT IRQ0 (pin 2)! */
+        if (last_sel == 0x14 && (v & 0xFF) == 0x02) {
+            v |= 0x00010000U; /* keep masked until PIT clock vector (0xEC) is written */
+        }
+        static int ilog = 0;
+        if (ilog < 40) {
+            ilog++;
+            fprintf(stderr, "[cbus2-ioapic] reg=0x%02x val=0x%08x\n", last_sel, v);
+        }
+        address_space_stl_le(&address_space_memory, 0xFEC00010ULL, v,
+                             MEMTXATTRS_UNSPECIFIED, NULL);
+    }
+}
+
+static const MemoryRegionOps cbus2_ioapic_proxy_ops = {
+    .read = cbus2_ioapic_proxy_read,
+    .write = cbus2_ioapic_proxy_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static uint64_t cbus2_sig_hi_read(void *opaque, hwaddr addr, unsigned size)
+{
+    static const uint8_t sig[16] = "Corollary\0\0\0\0\0\0";
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size && (addr + i) < 16; i++) {
+        v |= ((uint64_t)sig[addr + i]) << (i * 8);
+    }
+    return v;
+}
+
+static void cbus2_sig_hi_write(void *opaque, hwaddr addr, uint64_t val,
+                               unsigned size)
+{
+}
+
+static const MemoryRegionOps cbus2_sig_hi_ops = {
+    .read = cbus2_sig_hi_read,
+    .write = cbus2_sig_hi_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void cbus2_populate_rrd(uint8_t *buf, uint8_t num_cpus)
+{
+    static const char copyright[] =
+        "Copyright(C) Corollary, Inc. 1991. All Rights Reserved";
+    uint32_t off = 0;
+
+    memset(buf, 0, CBUS2_RRD_SIZE);
+    memcpy(buf + 0x0040, copyright, sizeof(copyright));
+
+    /* TLV chain starting at 0x0100: signature 0xFEEDBEEF (id, size=0) */
+    off = 0x0100;
+    stl_le_p(buf + off + 0, 0xFEEDBEEFU);
+    stl_le_p(buf + off + 4, 0);
+    off += 8;
+
+    /* TLV 1: ExtID Info Table (0x01BADCAB, 24-byte entries: N CPUs + 1 Memory + 1 System CSR + 0x7F) */
+    uint8_t n = num_cpus;
+    if (n < 1) {
+        n = 1;
+    }
+    if (n > CBUS2_MAX_CPUS) {
+        n = CBUS2_MAX_CPUS;
+    }
+    uint32_t extid_size = (uint32_t)(n + 3) * 24U;
+    stl_le_p(buf + off + 0, 0x01BADCABU);
+    stl_le_p(buf + off + 4, extid_size);
+    off += 8;
+    for (uint8_t i = 0; i < n; i++) {
+        uint8_t *e = buf + off + i * 24;
+        stl_le_p(e + 0, 0x80U | i);                 /* Present CPU | proc_id */
+        stl_le_p(e + 4, (uint32_t)(CBUS2_CSR_PHYS + (uint32_t)i * 0x10000U));
+        stl_le_p(e + 8, 0x00010000U);               /* 64 KiB CSR window */
+        /* Bit 5 (0x20) = C-Bus II CBC (populates Cbus2IpiRegister[cpu] @ +0x17E8);
+         * Bit 3 (0x08) = I/O Bridge on BSP */
+        stl_le_p(e + 12, (i == 0) ? 0x00000028U : 0x00000020U);
+    }
+    /* Memory Board entry (SubType=9, bit 7=0 -> CbusAddMemoryRegion(0, 256 MiB)) */
+    {
+        uint8_t *m = buf + off + n * 24;
+        stl_le_p(m + 0, 0x00090010U);               /* SubType=9 (Memory), id=0x10, bit7=0 */
+        stl_le_p(m + 4, 0x00000000U);               /* RAM base = 0 */
+        stl_le_p(m + 8, 0x10000000U);               /* RAM length = 256 MiB */
+        stl_le_p(m + 12, 0x00000000U);
+        stl_le_p(m + 16, 0xFE070000U);              /* Memory Board CSR phys base */
+        stl_le_p(m + 20, 0x00004000U);              /* Memory Board CSR len = 16 KiB */
+    }
+    /* System CSR Board entry (matches HWCFG_SYSTEM_CSR_BOARD_TYPE = 0x7E -> SystemTimer @ +0x2000) */
+    {
+        uint8_t *sb = buf + off + (n + 1) * 24;
+        stl_le_p(sb + 0, 0x0000007EU);              /* BoardType = 0x7E (System CSR) */
+        stl_le_p(sb + 4, (uint32_t)CBUS2_CSR_PHYS); /* System CSR phys base = 0xFE000000 */
+        stl_le_p(sb + 8, 0x00010000U);              /* 64 KiB window (incl. +0x2000 SystemTimer) */
+        stl_le_p(sb + 12, 0x00000000U);
+    }
+    stl_le_p(buf + off + (n + 2) * 24, 0x7FU);      /* Sentinel */
+    off += extid_size;
+
+    /* TLV 2: ExtCfg Info Table (0xDEEDCAFE, size=0x80 >= 0x70) */
+    stl_le_p(buf + off + 0, 0xDEEDCAFEU);
+    stl_le_p(buf + off + 4, 0x80);
+    off += 8;
+    buf[off + 0x10] = 0x00;        /* BSP processor ID = 0 */
+    buf[off + 0x11] = 0x01;        /* Enable base memory region -> HalpMemoryMapCount >= 1 */
+    buf[off + 0x64] = 0x04;        /* CBUS_GEN_FLAG_CBUS2 (selects Cbus2Ops @ 0x80018ca8) */
+    buf[off + 0x68] = 0x20;        /* CBUS_FEATURE_APIC_PRESENT */
+    buf[off + 0x6C] = 0x7E;        /* HWCFG_SYSTEM_CSR_BOARD_TYPE (distinct from BSP 0!) */
+    off += 0x80;
+
+    /* Terminator (id = 0, size = 0) */
+    stl_le_p(buf + off + 0, 0);
+    stl_le_p(buf + off + 4, 0);
+}
+
+static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
+{
+    CorollaryCbus2State *s = COROLLARY_CBUS2(dev);
+    ISADevice *isadev = ISA_DEVICE(dev);
+
+    memory_region_init_ram(&s->rrd_rom, OBJECT(dev), "cbus2-rrd",
+                           CBUS2_RRD_SIZE, errp);
+    if (*errp) {
+        return;
+    }
+    cbus2_populate_rrd(memory_region_get_ram_ptr(&s->rrd_rom), s->num_cpus);
+    memory_region_set_readonly(&s->rrd_rom, true);
+    memory_region_add_subregion_overlap(isa_address_space(isadev), CBUS2_RRD_PHYS,
+                                        &s->rrd_rom, 100);
+    /* Expose 16-byte "Corollary" signature at 0xFFFEFFF0 (top-of-4GB ROM shadow)
+     * as an MMIO read-only region for HALCBUS.DLL Step 3 scan without overlapping
+     * fabiBIOS's LZMA payload or requiring 4 KiB RAM alignment. */
+    memory_region_init_io(&s->rrd_hi, OBJECT(dev), &cbus2_sig_hi_ops, s,
+                          "cbus2-rrd-hi", 16);
+    memory_region_add_subregion_overlap(get_system_memory(), 0xFFFEFFF0ULL,
+                                        &s->rrd_hi, 100);
+
+    memory_region_init_io(&s->csr_mmio, OBJECT(dev), &cbus2_csr_ops, s,
+                          "cbus2-simpl-csr", CBUS2_CSR_SIZE);
+    memory_region_add_subregion(get_system_memory(), CBUS2_CSR_PHYS,
+                                &s->csr_mmio);
+
+    /* HALCBUS.DLL maps the C-Bus II Bridge's Intel I/O APIC at (CSR_PHYS - 0x02820000).
+     * Proxy that 4 KiB window straight to QEMU's real hardware IOAPIC at 0xFEC00000! */
+    memory_region_init_io(&s->ioapic_proxy, OBJECT(dev), &cbus2_ioapic_proxy_ops, s,
+                          "cbus2-ioapic-proxy", 0x1000);
+    memory_region_add_subregion(get_system_memory(), CBUS2_CSR_PHYS - 0x02820000ULL,
+                                &s->ioapic_proxy);
+
+    memory_region_init_io(&s->cpuid_io, OBJECT(dev), &cbus2_cpuid_ops, s,
+                          "cbus2-cpuid", 1);
+    isa_register_ioport(isadev, &s->cpuid_io, CBUS2_CPU_ID_IO);
+}
+
+static const Property corollary_cbus2_properties[] = {
+    DEFINE_PROP_UINT8("cpus", CorollaryCbus2State, num_cpus, 2),
+};
+
+static void corollary_cbus2_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    dc->realize = corollary_cbus2_realize;
+    device_class_set_props(dc, corollary_cbus2_properties);
+    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
+}
+
+static const TypeInfo corollary_cbus2_info = {
+    .name          = TYPE_COROLLARY_CBUS2,
+    .parent        = TYPE_ISA_DEVICE,
+    .instance_size = sizeof(CorollaryCbus2State),
+    .class_init    = corollary_cbus2_class_init,
+};
+
+static void corollary_cbus2_register_types(void)
+{
+    type_register_static(&corollary_cbus2_info);
+}
+
+type_init(corollary_cbus2_register_types)
