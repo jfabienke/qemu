@@ -74,6 +74,9 @@ struct CorollaryCbus2State {
     bool ap_started[CBUS2_MAX_CPUS];
     bool lapic_inited[CBUS2_MAX_CPUS];
     uint8_t irq_vec[16];
+    uint32_t bridge_hw_map[CBUS2_MAX_CPUS][16]; /* Per-bridge §4.2.30 HW map */
+    uint8_t bridge_pin[CBUS2_MAX_CPUS][16];     /* Per-(bridge,irq) IOAPIC pin, 0xFF=none */
+    int16_t ioapic_pin_owner[24];               /* -1=free, else (bridge<<4)|irq */
     uint8_t num_cpus;
     char *legacy_bus;
     CbusLegacyBusType legacy_bus_type;
@@ -284,13 +287,41 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
     /* C-Bus II CBC Hardware Interrupt Map (spec §4.2.30: 0x0600..0x0678, 16 IRQs x 8 bytes) -> IOAPIC
      * Decodes Figure 4-30 Mode bits (10:8):
      *   0 = disabled (masked), 1 = rising edge, 2 = falling edge,
-     *   5 = high level, 6 = low level (PCI INTx / MCA shared level-triggered). */
+     *   5 = high level, 6 = low level (PCI INTx / MCA shared level-triggered).
+     * Primary bridge (cpu_idx == 0) owns IOAPIC pins 0..15 (IRQ 0 -> pin 2).
+     * Independent secondary bridges (cpu_idx > 0) dynamically allocate free
+     * IOAPIC pins 16..23 so they never overwrite primary bridge routes. */
     if (off >= 0x0600 && off < 0x0680 && (off & 7) == 0) {
         uint32_t irq = (off - 0x0600) >> 3;
-        uint32_t pin = (irq == 0) ? 2 : irq;
+        uint32_t vec = (uint32_t)(val & 0xFF);
+        uint32_t mode = (uint32_t)((val >> 8) & 0x07);
+        int16_t owner = (int16_t)((cpu_idx << 4) | irq);
+        uint32_t pin = 0xFFU;
+
+        s->bridge_hw_map[cpu_idx][irq] = (uint32_t)val;
+
+        if (cpu_idx == 0) {
+            pin = (irq == 0) ? 2 : irq;
+            s->bridge_pin[0][irq] = (uint8_t)pin;
+            s->ioapic_pin_owner[pin] = owner;
+            s->irq_vec[irq] = (mode != 0) ? (uint8_t)vec : 0;
+        } else {
+            uint8_t cur_pin = s->bridge_pin[cpu_idx][irq];
+            if (cur_pin < 24 && s->ioapic_pin_owner[cur_pin] == owner) {
+                pin = cur_pin;
+            } else if (mode != 0 && vec >= 0x10) {
+                for (uint32_t p = 16; p < 24; p++) {
+                    if (s->ioapic_pin_owner[p] < 0) {
+                        pin = p;
+                        s->bridge_pin[cpu_idx][irq] = (uint8_t)p;
+                        s->ioapic_pin_owner[p] = owner;
+                        break;
+                    }
+                }
+            }
+        }
+
         if (pin < 24) {
-            uint32_t vec = (uint32_t)(val & 0xFF);
-            uint32_t mode = (uint32_t)((val >> 8) & 0x07);
             uint32_t dest = current_cpu ? ((uint32_t)current_cpu->cpu_index << 24) : 0;
             uint32_t redir_lo = 0x00010000U; /* masked by default */
             if (mode != 0 && vec >= 0x10) {
@@ -301,8 +332,10 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
                 if (mode == 2 || mode == 6) {
                     redir_lo |= 0x00002000U; /* IOAPIC active-low polarity */
                 }
+            } else if (cpu_idx > 0) {
+                s->ioapic_pin_owner[pin] = -1;
+                s->bridge_pin[cpu_idx][irq] = 0xFFU;
             }
-            s->irq_vec[irq] = (mode != 0) ? (uint8_t)vec : 0;
             fprintf(stderr, "[cbus2-irq] bridge=%u cur=%u irq=%u(pin=%u) vec=0x%02x mode=%u redir=0x%08x\n",
                     cpu_idx, current_cpu ? current_cpu->cpu_index : 0, irq, pin, vec, mode, redir_lo);
             address_space_stl_le(&address_space_memory, 0xFEC00000ULL,
@@ -1180,6 +1213,11 @@ static void corollary_cbus2_reset(DeviceState *dev)
     memset(s->ap_started, 0, sizeof(s->ap_started));
     memset(s->lapic_inited, 0, sizeof(s->lapic_inited));
     memset(s->irq_vec, 0, sizeof(s->irq_vec));
+    memset(s->bridge_hw_map, 0, sizeof(s->bridge_hw_map));
+    memset(s->bridge_pin, 0xFF, sizeof(s->bridge_pin));
+    for (int p = 0; p < 24; p++) {
+        s->ioapic_pin_owner[p] = -1;
+    }
     s->eisa_ctrl = 0x01;
     s->eisa_status = 0;
     s->eisa_peer_status = 0;
