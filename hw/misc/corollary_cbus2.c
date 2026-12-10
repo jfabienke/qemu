@@ -16,6 +16,7 @@
 #include "qapi/error.h"
 #include "qom/object.h"
 #include "cpu.h"
+#include "hw/i386/apic_internal.h"
 
 #define TYPE_COROLLARY_CBUS2 "corollary-cbus2"
 OBJECT_DECLARE_SIMPLE_TYPE(CorollaryCbus2State, COROLLARY_CBUS2)
@@ -71,6 +72,33 @@ static void cbus2_queue_or_deliver_vec(CorollaryCbus2State *s, unsigned cpu_idx,
                          0x00004000U | vec, MEMTXATTRS_UNSPECIFIED, NULL);
 }
 
+static void cbus2_clear_pending_vec(CorollaryCbus2State *s, unsigned cpu_idx,
+                                    uint8_t vec)
+{
+    if (cpu_idx >= CBUS2_MAX_CPUS) {
+        return;
+    }
+    s->intr_pending[cpu_idx][vec] = 0;
+    CPUState *target = qemu_get_cpu(cpu_idx);
+    if (target) {
+        X86CPU *x86 = X86_CPU(target);
+        if (x86->apic_state) {
+            APICCommonState *apic = APIC_COMMON(x86->apic_state);
+            apic->irr[vec >> 5] &= ~(1U << (vec & 31));
+            bool any_irr = false;
+            for (int i = 0; i < 8; i++) {
+                if (apic->irr[i] != 0) {
+                    any_irr = true;
+                    break;
+                }
+            }
+            if (!any_irr) {
+                cpu_reset_interrupt(target, CPU_INTERRUPT_HARD);
+            }
+        }
+    }
+}
+
 static uint64_t cbus2_csr_read(void *opaque, hwaddr addr, unsigned size)
 {
     CorollaryCbus2State *s = opaque;
@@ -89,12 +117,16 @@ static uint64_t cbus2_csr_read(void *opaque, hwaddr addr, unsigned size)
         /* §4.2.35 Interrupt Pending register: readable pending bit (0 or 1) */
         uint8_t vec = (uint8_t)((off - 0x1800) >> 3);
         val = s->intr_pending[cpu_idx][vec];
-        if (!val && current_cpu && current_cpu->cpu_index == cpu_idx && current_cpu->as) {
-            hwaddr irr_addr = 0xFEE00200ULL + (((hwaddr)vec >> 5) << 4);
-            uint32_t irr_word = address_space_ldl_le(current_cpu->as, irr_addr,
-                                                     MEMTXATTRS_UNSPECIFIED, NULL);
-            if (irr_word & (1U << (vec & 31))) {
-                val = 1;
+        if (!val) {
+            CPUState *target = qemu_get_cpu(cpu_idx);
+            if (target) {
+                X86CPU *x86 = X86_CPU(target);
+                if (x86->apic_state) {
+                    APICCommonState *apic = APIC_COMMON(x86->apic_state);
+                    if (apic->irr[vec >> 5] & (1U << (vec & 31))) {
+                        val = 1;
+                    }
+                }
             }
         }
     } else if (off < 0x1000) {
@@ -290,12 +322,12 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
                current_cpu && current_cpu->as) {
         /* C-Bus II Interrupt Pending register (§4.2.35: 0x1800..0x1FF8):
          * Writing 1 sets the Interrupt Pending bit independent of Interrupt Config;
-         * writing 0 clears a queued (masked) pending bit. */
+         * writing 0 cancels the pending vector in both shadow state and LAPIC IRR. */
         uint8_t vec = (uint8_t)((off - 0x1800) >> 3);
         if ((val & 1) != 0) {
             cbus2_queue_or_deliver_vec(s, cpu_idx, vec, current_cpu->as);
         } else {
-            s->intr_pending[cpu_idx][vec] = 0;
+            cbus2_clear_pending_vec(s, cpu_idx, vec);
         }
     }
 }
