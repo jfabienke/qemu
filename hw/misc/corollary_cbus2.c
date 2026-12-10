@@ -16,6 +16,7 @@
 #include "qapi/error.h"
 #include "qom/object.h"
 #include "cpu.h"
+#include "hw/i386/apic.h"
 #include "hw/i386/apic_internal.h"
 
 #define TYPE_COROLLARY_CBUS2 "corollary-cbus2"
@@ -85,16 +86,9 @@ static void cbus2_clear_pending_vec(CorollaryCbus2State *s, unsigned cpu_idx,
         if (x86->apic_state) {
             APICCommonState *apic = APIC_COMMON(x86->apic_state);
             apic->irr[vec >> 5] &= ~(1U << (vec & 31));
-            bool any_irr = false;
-            for (int i = 0; i < 8; i++) {
-                if (apic->irr[i] != 0) {
-                    any_irr = true;
-                    break;
-                }
-            }
-            if (!any_irr) {
-                cpu_reset_interrupt(target, CPU_INTERRUPT_HARD);
-            }
+            /* Use QEMU's canonical APIC update path: schedules CPU_INTERRUPT_POLL
+             * on remote CPUs and preserves pending legacy 8259 PIC ExtINT state. */
+            apic_poll_irq(apic);
         }
     }
 }
