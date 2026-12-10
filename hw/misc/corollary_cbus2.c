@@ -10,6 +10,7 @@
 #include "qemu/osdep.h"
 #include "qemu/timer.h"
 #include "hw/isa/isa.h"
+#include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
@@ -28,6 +29,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(CorollaryCbus2State, COROLLARY_CBUS2)
 #define CBUS2_CSR_PHYS   0xFE000000ULL
 #define CBUS2_CSR_SIZE   (CBUS2_MAX_CPUS * 0x00010000) /* 16 x 64 KiB per-CPU SIMPL CSR windows */
 #define CBUS2_CPU_ID_IO  0x00F1
+#define CBUS2_EISA_SLOT0_IO 0x0C80
+#define CBUS2_EISA_SLOT1_IO 0x1C80
+#define CBUS2_EISA_FIFO_SZ  4096
+
+typedef enum CbusLegacyBusType {
+    CBUS_LEGACY_ISA = 0,
+    CBUS_LEGACY_EISA = 1,
+    CBUS_LEGACY_MCA = 2,
+} CbusLegacyBusType;
 
 struct CorollaryCbus2State {
     ISADevice parent_obj;
@@ -37,6 +47,9 @@ struct CorollaryCbus2State {
     MemoryRegion csr_mmio;
     MemoryRegion ioapic_proxy;
     MemoryRegion cpuid_io;
+    MemoryRegion eisa_slot0_io;
+    MemoryRegion eisa_slot1_io;
+    qemu_irq eisa_irq_line;
     uint32_t csr_regs[CBUS2_MAX_CPUS][0x400]; /* 4 KiB shadow per CPU */
     uint8_t intr_pending[CBUS2_MAX_CPUS][256]; /* §4.2.35 Interrupt Pending bits */
     bool bridge_inited;
@@ -44,6 +57,15 @@ struct CorollaryCbus2State {
     bool lapic_inited[CBUS2_MAX_CPUS];
     uint8_t irq_vec[16];
     uint8_t num_cpus;
+    char *legacy_bus;
+    CbusLegacyBusType legacy_bus_type;
+    uint8_t eisa_irq;
+    /* EISA Slot 1 virtual 24-bit bus-master DMA/IRQ test adapter state */
+    uint8_t eisa_ctrl;
+    uint8_t eisa_status;
+    uint32_t eisa_dma_addr; /* Hardware-masked to 24 bits (0x00FFFFFF) */
+    uint16_t eisa_dma_len;
+    uint8_t eisa_fifo[CBUS2_EISA_FIFO_SZ];
 };
 
 static int cbus2_highest_lapic_isr(AddressSpace *as)
@@ -521,10 +543,140 @@ static void cbus2_populate_rrd(uint8_t *buf, uint8_t num_cpus)
     stl_le_p(buf + off + 4, 0);
 }
 
+/* EISA Slot 0 (System Board ID: COR0001 = 0x0E, 0x52, 0x00, 0x01) */
+static uint64_t cbus2_eisa_slot0_read(void *opaque, hwaddr addr, unsigned size)
+{
+    static const uint8_t id[4] = { 0x0E, 0x52, 0x00, 0x01 };
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size && (addr + i) < 4; i++) {
+        v |= (uint64_t)id[addr + i] << (i * 8);
+    }
+    return v;
+}
+
+static void cbus2_eisa_slot0_write(void *opaque, hwaddr addr, uint64_t val,
+                                   unsigned size)
+{
+}
+
+static const MemoryRegionOps cbus2_eisa_slot0_ops = {
+    .read = cbus2_eisa_slot0_read,
+    .write = cbus2_eisa_slot0_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* EISA Slot 1 (24-bit EISA DMA/IRQ Test Adapter: COR1001 = 0x0E, 0x52, 0x10, 0x01)
+ *   +0x00..+0x03 (RO): EISA Compressed ID
+ *   +0x04        (RW): Expansion Board Control (bit 0 = ENABLE)
+ *   +0x08..+0x0B (RW): 24-bit DMA physical address (masked to 0x00FFFFFF!)
+ *   +0x0C..+0x0D (RW): DMA transfer length (1..4096)
+ *   +0x0E        (RW): Command/Status:
+ *                        WR 0x01 = DMA RAM->FIFO (stores byte ^ 0xA5), raises IRQ
+ *                        WR 0x02 = DMA FIFO->RAM, raises IRQ
+ *                        WR 0x80 = Ack/clear IRQ pending & deassert level line
+ *                        RD      = status (bit 0 = write done, bit 1 = read done, bit 7 = IRQ) */
+static uint64_t cbus2_eisa_slot1_read(void *opaque, hwaddr addr, unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    static const uint8_t id[4] = { 0x0E, 0x52, 0x10, 0x01 };
+    uint64_t v = 0;
+
+    for (unsigned i = 0; i < size; i++) {
+        hwaddr a = addr + i;
+        uint8_t b = 0xFF;
+        if (a < 4) {
+            b = id[a];
+        } else if (a == 4) {
+            b = s->eisa_ctrl;
+        } else if (a >= 8 && a < 12) {
+            b = (uint8_t)((s->eisa_dma_addr >> ((a - 8) * 8)) & 0xFFU);
+        } else if (a == 12) {
+            b = (uint8_t)(s->eisa_dma_len & 0xFFU);
+        } else if (a == 13) {
+            b = (uint8_t)((s->eisa_dma_len >> 8) & 0xFFU);
+        } else if (a == 14) {
+            b = s->eisa_status;
+        }
+        v |= (uint64_t)b << (i * 8);
+    }
+    return v;
+}
+
+static void cbus2_eisa_slot1_write(void *opaque, hwaddr addr, uint64_t val,
+                                   unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+
+    for (unsigned i = 0; i < size; i++) {
+        hwaddr a = addr + i;
+        uint8_t b = (uint8_t)((val >> (i * 8)) & 0xFFU);
+        if (a == 4) {
+            s->eisa_ctrl = b;
+        } else if (a >= 8 && a < 12) {
+            unsigned shift = (unsigned)((a - 8) * 8);
+            s->eisa_dma_addr = (s->eisa_dma_addr & ~(0xFFU << shift)) | ((uint32_t)b << shift);
+            s->eisa_dma_addr &= 0x00FFFFFFU; /* Strict 24-bit hardware address bus! */
+        } else if (a == 12) {
+            s->eisa_dma_len = (s->eisa_dma_len & 0xFF00U) | b;
+        } else if (a == 13) {
+            s->eisa_dma_len = (s->eisa_dma_len & 0x00FFU) | ((uint16_t)b << 8);
+        } else if (a == 14) {
+            uint32_t len = s->eisa_dma_len;
+            if (len > CBUS2_EISA_FIFO_SZ) {
+                len = CBUS2_EISA_FIFO_SZ;
+            }
+            if (b == 0x01 && len > 0) {
+                uint8_t tmp[CBUS2_EISA_FIFO_SZ];
+                address_space_read(&address_space_memory, s->eisa_dma_addr,
+                                   MEMTXATTRS_UNSPECIFIED, tmp, len);
+                for (uint32_t k = 0; k < len; k++) {
+                    s->eisa_fifo[k] = tmp[k] ^ 0xA5U;
+                }
+                s->eisa_status |= 0x81U;
+                fprintf(stderr, "[cbus2-eisa] DMA WRITE addr=0x%06x len=%u -> raise IRQ %u\n",
+                        s->eisa_dma_addr, len, s->eisa_irq);
+                qemu_set_irq(s->eisa_irq_line, 1);
+            } else if (b == 0x02 && len > 0) {
+                address_space_write(&address_space_memory, s->eisa_dma_addr,
+                                    MEMTXATTRS_UNSPECIFIED, s->eisa_fifo, len);
+                s->eisa_status |= 0x82U;
+                fprintf(stderr, "[cbus2-eisa] DMA READ  addr=0x%06x len=%u -> raise IRQ %u\n",
+                        s->eisa_dma_addr, len, s->eisa_irq);
+                qemu_set_irq(s->eisa_irq_line, 1);
+            } else if (b == 0x80) {
+                s->eisa_status &= ~0x80U;
+                fprintf(stderr, "[cbus2-eisa] ACK IRQ %u (status=0x%02x)\n",
+                        s->eisa_irq, s->eisa_status);
+                qemu_set_irq(s->eisa_irq_line, 0);
+            }
+        }
+    }
+}
+
+static const MemoryRegionOps cbus2_eisa_slot1_ops = {
+    .read = cbus2_eisa_slot1_read,
+    .write = cbus2_eisa_slot1_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
 static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
 {
     CorollaryCbus2State *s = COROLLARY_CBUS2(dev);
     ISADevice *isadev = ISA_DEVICE(dev);
+
+    if (!s->legacy_bus || strcmp(s->legacy_bus, "isa") == 0) {
+        s->legacy_bus_type = CBUS_LEGACY_ISA;
+    } else if (strcmp(s->legacy_bus, "eisa") == 0) {
+        s->legacy_bus_type = CBUS_LEGACY_EISA;
+    } else if (strcmp(s->legacy_bus, "mca") == 0) {
+        s->legacy_bus_type = CBUS_LEGACY_MCA;
+    } else {
+        error_setg(errp, "Invalid legacy-bus '%s' (expected isa, eisa, or mca)",
+                   s->legacy_bus);
+        return;
+    }
 
     memory_region_init_ram(&s->rrd_rom, OBJECT(dev), "cbus2-rrd",
                            CBUS2_RRD_SIZE, errp);
@@ -563,10 +715,22 @@ static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->cpuid_io, OBJECT(dev), &cbus2_cpuid_ops, s,
                           "cbus2-cpuid", 1);
     isa_register_ioport(isadev, &s->cpuid_io, CBUS2_CPU_ID_IO);
+
+    if (s->legacy_bus_type == CBUS_LEGACY_EISA) {
+        s->eisa_irq_line = isa_get_irq(isadev, s->eisa_irq);
+        memory_region_init_io(&s->eisa_slot0_io, OBJECT(dev), &cbus2_eisa_slot0_ops, s,
+                              "cbus2-eisa-slot0", 4);
+        isa_register_ioport(isadev, &s->eisa_slot0_io, CBUS2_EISA_SLOT0_IO);
+        memory_region_init_io(&s->eisa_slot1_io, OBJECT(dev), &cbus2_eisa_slot1_ops, s,
+                              "cbus2-eisa-slot1", 16);
+        isa_register_ioport(isadev, &s->eisa_slot1_io, CBUS2_EISA_SLOT1_IO);
+    }
 }
 
 static const Property corollary_cbus2_properties[] = {
     DEFINE_PROP_UINT8("cpus", CorollaryCbus2State, num_cpus, 2),
+    DEFINE_PROP_STRING("legacy-bus", CorollaryCbus2State, legacy_bus),
+    DEFINE_PROP_UINT8("eisa-irq", CorollaryCbus2State, eisa_irq, 10),
 };
 
 static void corollary_cbus2_reset(DeviceState *dev)
@@ -579,6 +743,14 @@ static void corollary_cbus2_reset(DeviceState *dev)
     memset(s->ap_started, 0, sizeof(s->ap_started));
     memset(s->lapic_inited, 0, sizeof(s->lapic_inited));
     memset(s->irq_vec, 0, sizeof(s->irq_vec));
+    s->eisa_ctrl = 0x01;
+    s->eisa_status = 0;
+    s->eisa_dma_addr = 0;
+    s->eisa_dma_len = 0;
+    memset(s->eisa_fifo, 0, sizeof(s->eisa_fifo));
+    if (s->eisa_irq_line) {
+        qemu_set_irq(s->eisa_irq_line, 0);
+    }
     if (s->rrd_rom_sys.enabled) {
         memory_region_set_enabled(&s->rrd_rom_sys, false);
     }
