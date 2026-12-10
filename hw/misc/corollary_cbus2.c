@@ -79,12 +79,18 @@ struct CorollaryCbus2State {
     CbusLegacyBusType legacy_bus_type;
     uint8_t eisa_irq;
     uint8_t mca_irq;
-    /* EISA Slot 1 virtual 24-bit bus-master DMA/IRQ test adapter state */
+    /* EISA Slot 1 virtual 24-bit bus-master DMA/IRQ + real 8237A ch5 test state */
     uint8_t eisa_ctrl;
     uint8_t eisa_status;
+    uint8_t eisa_peer_status;
+    bool eisa_irq_a;
+    bool eisa_irq_b;
     uint32_t eisa_dma_addr; /* Hardware-masked to 24 bits (0x00FFFFFF) */
     uint16_t eisa_dma_len;
     uint8_t eisa_fifo[CBUS2_EISA_FIFO_SZ];
+    IsaDma *isa_dma5;
+    uint8_t eisa_dma5_cmd; /* 1=RAM->FIFO, 2=FIFO->RAM, 3=half-transfer RAM->FIFO */
+    uint8_t eisa_dma5_fifo[CBUS2_EISA_FIFO_SZ];
     /* MCA POS + Extended DMA + Dual-Adapter Shared-IRQ state */
     uint8_t mca_slot_sel;
     uint16_t mca_pos_subaddr;
@@ -597,16 +603,71 @@ static const MemoryRegionOps cbus2_eisa_slot0_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-/* EISA Slot 1 (24-bit EISA DMA/IRQ Test Adapter: COR1001 = 0x0E, 0x52, 0x10, 0x01)
+static void cbus2_eisa_update_irq(CorollaryCbus2State *s)
+{
+    if (s->eisa_irq_line) {
+        qemu_set_irq(s->eisa_irq_line, (s->eisa_irq_a || s->eisa_irq_b) ? 1 : 0);
+    }
+}
+
+/* Real Intel 8237A (QEMU hw/dma/i8257.c) channel 5 subordinate DMA callback */
+static int cbus2_isa_dma5_handler(void *opaque, int nchan, int pos, int size)
+{
+    CorollaryCbus2State *s = opaque;
+    IsaDmaClass *k = ISADMA_GET_CLASS(s->isa_dma5);
+    int xfer = size;
+
+    if (s->eisa_dma5_cmd == 0 || size <= 0) {
+        return 0;
+    }
+    if (xfer > CBUS2_EISA_FIFO_SZ) {
+        xfer = CBUS2_EISA_FIFO_SZ;
+    }
+    if (s->eisa_dma5_cmd == 3 && xfer >= 2) {
+        /* Half-transfer to exercise real 8237A residual count in HalReadDmaCounter */
+        xfer /= 2;
+    }
+
+    if (s->eisa_dma5_cmd == 1 || s->eisa_dma5_cmd == 3) {
+        uint8_t tmp[CBUS2_EISA_FIFO_SZ];
+        k->read_memory(s->isa_dma5, nchan, tmp, pos, xfer);
+        for (int i = 0; i < xfer; i++) {
+            s->eisa_dma5_fifo[i] = tmp[i] ^ 0x3CU;
+        }
+        fprintf(stderr, "[cbus2-8237] ch=%d RAM->FIFO pos=%d xfer=%d/%d\n",
+                nchan, pos, xfer, size);
+    } else if (s->eisa_dma5_cmd == 2) {
+        k->write_memory(s->isa_dma5, nchan, s->eisa_dma5_fifo, pos, xfer);
+        fprintf(stderr, "[cbus2-8237] ch=%d FIFO->RAM pos=%d xfer=%d/%d\n",
+                nchan, pos, xfer, size);
+    }
+
+    s->eisa_dma5_cmd = 0;
+    k->release_DREQ(s->isa_dma5, nchan);
+    s->eisa_status |= 0x84U;
+    s->eisa_irq_a = true;
+    cbus2_eisa_update_irq(s);
+    return xfer;
+}
+
+/* EISA Slot 1 (24-bit EISA DMA/IRQ + real 8237A ch5 + shared-IRQ peer: COR1001)
  *   +0x00..+0x03 (RO): EISA Compressed ID
  *   +0x04        (RW): Expansion Board Control (bit 0 = ENABLE)
  *   +0x08..+0x0B (RW): 24-bit DMA physical address (masked to 0x00FFFFFF!)
  *   +0x0C..+0x0D (RW): DMA transfer length (1..4096)
  *   +0x0E        (RW): Command/Status:
- *                        WR 0x01 = DMA RAM->FIFO (stores byte ^ 0xA5), raises IRQ
- *                        WR 0x02 = DMA FIFO->RAM, raises IRQ
- *                        WR 0x80 = Ack/clear IRQ pending & deassert level line
- *                        RD      = status (bit 0 = write done, bit 1 = read done, bit 7 = IRQ) */
+ *                        WR 0x01 = 24-bit BM DMA RAM->FIFO (stores byte ^ 0xA5), raises IRQ A
+ *                        WR 0x02 = 24-bit BM DMA FIFO->RAM, raises IRQ A
+ *                        WR 0x05 = Real 8237A ch5 subordinate DMA RAM->FIFO (^ 0x3C), raises IRQ A
+ *                        WR 0x06 = Real 8237A ch5 subordinate DMA FIFO->RAM, raises IRQ A
+ *                        WR 0x07 = Real 8237A ch5 partial (1/2) RAM->FIFO, raises IRQ A
+ *                        WR 0x10 = Assert IRQ A directly
+ *                        WR 0x80 = Ack/clear IRQ A
+ *                        RD      = status (bit 7 = IRQ A)
+ *   +0x0F        (RW): Shared-IRQ Peer Device B:
+ *                        WR 0x10 = Assert IRQ B on shared wire-OR EISA IRQ line
+ *                        WR 0x80 = Ack/clear IRQ B
+ *                        RD      = peer status (bit 7 = IRQ B) */
 static uint64_t cbus2_eisa_slot1_read(void *opaque, hwaddr addr, unsigned size)
 {
     CorollaryCbus2State *s = opaque;
@@ -627,7 +688,9 @@ static uint64_t cbus2_eisa_slot1_read(void *opaque, hwaddr addr, unsigned size)
         } else if (a == 13) {
             b = (uint8_t)((s->eisa_dma_len >> 8) & 0xFFU);
         } else if (a == 14) {
-            b = s->eisa_status;
+            b = (s->eisa_status & 0x7FU) | (s->eisa_irq_a ? 0x80U : 0x00U);
+        } else if (a == 15) {
+            b = (s->eisa_peer_status & 0x7FU) | (s->eisa_irq_b ? 0x80U : 0x00U);
         }
         v |= (uint64_t)b << (i * 8);
     }
@@ -665,21 +728,39 @@ static void cbus2_eisa_slot1_write(void *opaque, hwaddr addr, uint64_t val,
                     s->eisa_fifo[k] = tmp[k] ^ 0xA5U;
                 }
                 s->eisa_status |= 0x81U;
+                s->eisa_irq_a = true;
                 fprintf(stderr, "[cbus2-eisa] DMA WRITE addr=0x%06x len=%u -> raise IRQ %u\n",
                         s->eisa_dma_addr, len, s->eisa_irq);
-                qemu_set_irq(s->eisa_irq_line, 1);
+                cbus2_eisa_update_irq(s);
             } else if (b == 0x02 && len > 0) {
                 address_space_write(&address_space_memory, s->eisa_dma_addr,
                                     MEMTXATTRS_UNSPECIFIED, s->eisa_fifo, len);
                 s->eisa_status |= 0x82U;
+                s->eisa_irq_a = true;
                 fprintf(stderr, "[cbus2-eisa] DMA READ  addr=0x%06x len=%u -> raise IRQ %u\n",
                         s->eisa_dma_addr, len, s->eisa_irq);
-                qemu_set_irq(s->eisa_irq_line, 1);
+                cbus2_eisa_update_irq(s);
+            } else if ((b == 0x05 || b == 0x06 || b == 0x07) && s->isa_dma5) {
+                IsaDmaClass *k = ISADMA_GET_CLASS(s->isa_dma5);
+                s->eisa_dma5_cmd = (b == 0x05) ? 1 : ((b == 0x06) ? 2 : 3);
+                k->hold_DREQ(s->isa_dma5, 5);
+                k->schedule(s->isa_dma5);
+            } else if (b == 0x10) {
+                s->eisa_irq_a = true;
+                cbus2_eisa_update_irq(s);
             } else if (b == 0x80) {
                 s->eisa_status &= ~0x80U;
-                fprintf(stderr, "[cbus2-eisa] ACK IRQ %u (status=0x%02x)\n",
-                        s->eisa_irq, s->eisa_status);
-                qemu_set_irq(s->eisa_irq_line, 0);
+                s->eisa_irq_a = false;
+                cbus2_eisa_update_irq(s);
+            }
+        } else if (a == 15) {
+            if (b == 0x10) {
+                s->eisa_peer_status |= 0x01U;
+                s->eisa_irq_b = true;
+                cbus2_eisa_update_irq(s);
+            } else if (b == 0x80) {
+                s->eisa_irq_b = false;
+                cbus2_eisa_update_irq(s);
             }
         }
     }
@@ -1054,6 +1135,11 @@ static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
         memory_region_init_io(&s->eisa_slot1_io, OBJECT(dev), &cbus2_eisa_slot1_ops, s,
                               "cbus2-eisa-slot1", 16);
         isa_register_ioport(isadev, &s->eisa_slot1_io, CBUS2_EISA_SLOT1_IO);
+        s->isa_dma5 = isa_bus_get_dma(isa_bus_from_device(isadev), 5);
+        if (s->isa_dma5) {
+            IsaDmaClass *k = ISADMA_GET_CLASS(s->isa_dma5);
+            k->register_channel(s->isa_dma5, 5, cbus2_isa_dma5_handler, s);
+        }
     } else if (s->legacy_bus_type == CBUS_LEGACY_MCA) {
         s->mca_irq_line = isa_get_irq(isadev, s->mca_irq);
         memory_region_init_io(&s->mca_dma_func_io, OBJECT(dev), &cbus2_mca_dma_func_ops, s,
@@ -1096,9 +1182,14 @@ static void corollary_cbus2_reset(DeviceState *dev)
     memset(s->irq_vec, 0, sizeof(s->irq_vec));
     s->eisa_ctrl = 0x01;
     s->eisa_status = 0;
+    s->eisa_peer_status = 0;
+    s->eisa_irq_a = false;
+    s->eisa_irq_b = false;
     s->eisa_dma_addr = 0;
     s->eisa_dma_len = 0;
+    s->eisa_dma5_cmd = 0;
     memset(s->eisa_fifo, 0, sizeof(s->eisa_fifo));
+    memset(s->eisa_dma5_fifo, 0, sizeof(s->eisa_dma5_fifo));
     if (s->eisa_irq_line) {
         qemu_set_irq(s->eisa_irq_line, 0);
     }
