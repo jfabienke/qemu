@@ -22,9 +22,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(CorollaryCbus2State, COROLLARY_CBUS2)
 
 #define CBUS2_RRD_PHYS   0x000E0000ULL
 #define CBUS2_RRD_SIZE   0x8000
-#define CBUS2_MAX_CPUS   8
+#define CBUS2_MAX_CPUS   16
 #define CBUS2_CSR_PHYS   0xFE000000ULL
-#define CBUS2_CSR_SIZE   (CBUS2_MAX_CPUS * 0x00010000) /* 8 x 64 KiB per-CPU SIMPL CSR windows */
+#define CBUS2_CSR_SIZE   (CBUS2_MAX_CPUS * 0x00010000) /* 16 x 64 KiB per-CPU SIMPL CSR windows */
 #define CBUS2_CPU_ID_IO  0x00F1
 
 struct CorollaryCbus2State {
@@ -35,8 +35,41 @@ struct CorollaryCbus2State {
     MemoryRegion ioapic_proxy;
     MemoryRegion cpuid_io;
     uint32_t csr_regs[CBUS2_MAX_CPUS][0x400]; /* 4 KiB shadow per CPU */
+    uint8_t intr_pending[CBUS2_MAX_CPUS][256]; /* §4.2.35 Interrupt Pending bits */
     uint8_t num_cpus;
 };
+
+static int cbus2_highest_lapic_isr(AddressSpace *as)
+{
+    for (int i = 7; i >= 0; i--) {
+        uint32_t w = address_space_ldl_le(as, 0xFEE00100ULL + (hwaddr)i * 0x10ULL,
+                                          MEMTXATTRS_UNSPECIFIED, NULL);
+        if (w != 0) {
+            return (i * 32) + (31 - __builtin_clz(w));
+        }
+    }
+    return -1;
+}
+
+static void cbus2_queue_or_deliver_vec(CorollaryCbus2State *s, unsigned cpu_idx,
+                                       uint8_t vec, AddressSpace *sender_as)
+{
+    if (cpu_idx >= CBUS2_MAX_CPUS || vec < 0x10 || !sender_as) {
+        return;
+    }
+    uint8_t target_tpr = (uint8_t)(s->csr_regs[cpu_idx][0x0200 >> 2] & 0xFF);
+    if (vec <= target_tpr) {
+        /* Masked by target CPU's Task Priority: keep readable/clearable in §4.2.35 */
+        s->intr_pending[cpu_idx][vec] = 1;
+        return;
+    }
+    /* Unmasked: deliver immediately and auto-clear pending bit per §4.2.35 */
+    s->intr_pending[cpu_idx][vec] = 0;
+    address_space_stl_le(sender_as, 0xFEE00310ULL,
+                         (uint32_t)cpu_idx << 24, MEMTXATTRS_UNSPECIFIED, NULL);
+    address_space_stl_le(sender_as, 0xFEE00300ULL,
+                         0x00004000U | vec, MEMTXATTRS_UNSPECIFIED, NULL);
+}
 
 static uint64_t cbus2_csr_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -52,6 +85,18 @@ static uint64_t cbus2_csr_read(void *opaque, hwaddr addr, unsigned size)
     if (off == 0x0200 && current_cpu && current_cpu->cpu_index < CBUS2_MAX_CPUS) {
         /* C-Bus II Task Priority (0x0200) is CPU-private (self-aliased like LAPIC TPR) */
         val = s->csr_regs[current_cpu->cpu_index][off >> 2];
+    } else if (off >= 0x1800 && off < 0x2000 && (off & 7) == 0) {
+        /* §4.2.35 Interrupt Pending register: readable pending bit (0 or 1) */
+        uint8_t vec = (uint8_t)((off - 0x1800) >> 3);
+        val = s->intr_pending[cpu_idx][vec];
+        if (!val && current_cpu && current_cpu->cpu_index == cpu_idx && current_cpu->as) {
+            hwaddr irr_addr = 0xFEE00200ULL + (((hwaddr)vec >> 5) << 4);
+            uint32_t irr_word = address_space_ldl_le(current_cpu->as, irr_addr,
+                                                     MEMTXATTRS_UNSPECIFIED, NULL);
+            if (irr_word & (1U << (vec & 31))) {
+                val = 1;
+            }
+        }
     } else if (off < 0x1000) {
         val = s->csr_regs[cpu_idx][off >> 2];
     }
@@ -101,7 +146,8 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
                                  MEMTXATTRS_UNSPECIFIED, NULL);
             address_space_stl_le(current_cpu->as, 0xFEE000E0ULL, 0xFFFFFFFFU,
                                  MEMTXATTRS_UNSPECIFIED, NULL);
-            address_space_stl_le(current_cpu->as, 0xFEE000D0ULL, (1U << cur) << 24,
+            address_space_stl_le(current_cpu->as, 0xFEE000D0ULL,
+                                 (cur < 8) ? ((1U << cur) << 24) : 0U,
                                  MEMTXATTRS_UNSPECIFIED, NULL);
             address_space_stl_le(current_cpu->as, 0xFEE00350ULL, 0x00010700U,
                                  MEMTXATTRS_UNSPECIFIED, NULL);
@@ -187,35 +233,42 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
     }
 
     /* C-Bus II Interrupt Request registers (spec §4.2.34: 0x1000..0x17F8, 8 bytes/vec):
-     * Writing non-zero to CSR[cpu_idx] + 0x1000 + vec*8 delivers vector `vec` to `cpu_idx`. */
-    if (off >= 0x1000 && off < 0x1800 && (off & 7) == 0 && val != 0 &&
+     * Writing non-zero to CSR[cpu_idx] + 0x1000 + vec*8 queues or delivers `vec` to `cpu_idx`. */
+    if (off >= 0x1000 && off < 0x1800 && (off & 7) == 0 && (val & 1) != 0 &&
         current_cpu && current_cpu->as) {
         uint8_t vec = (uint8_t)((off - 0x1000) >> 3);
-        if (vec >= 0x10) {
-            address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
-                                 (uint32_t)cpu_idx << 24, MEMTXATTRS_UNSPECIFIED, NULL);
-            address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
-                                 0x00004000U | vec, MEMTXATTRS_UNSPECIFIED, NULL);
-        }
+        cbus2_queue_or_deliver_vec(s, cpu_idx, vec, current_cpu->as);
     }
 
     if (off == 0x0200 && current_cpu && current_cpu->as) {
         /* C-Bus II Task Priority (0x0200) -> mirror to LAPIC TPR (0xFEE00080).
-         * On C-Bus II CBC, software/IPI vectors (0x1F APC, 0x2F DPC, 0xFD IPI)
-         * are auto-EOI and only lower Task Priority (0x0200) in HalEndSystemInterrupt;
-         * mirror a TPR drop to LAPIC EOI so ISR clears and queued IPIs/DPCs deliver! */
-        static uint8_t prev_tpr[CBUS2_MAX_CPUS];
+         * On real C-Bus II CBC hardware (§4.2.35), software/IPI vectors (0x1F APC,
+         * 0x2F DPC, 0xFD IPI) auto-clear their Interrupt Pending bit upon delivery
+         * and have NO explicit EOI register write.
+         * Only pulse LAPIC EOI when the HIGHEST in-service LAPIC ISR vector is
+         * one of those auto-EOI vectors (never blindly on every TPR drop, which
+         * would prematurely acknowledge an outer nested hardware IRQ!). */
         unsigned cur = current_cpu->cpu_index;
         uint8_t new_tpr = (uint8_t)(val & 0xFF);
+        address_space_stl_le(current_cpu->as, 0xFEE00080ULL, (uint32_t)new_tpr,
+                             MEMTXATTRS_UNSPECIFIED, NULL);
         if (cur < CBUS2_MAX_CPUS) {
-            if (new_tpr < prev_tpr[cur]) {
+            int top_isr = cbus2_highest_lapic_isr(current_cpu->as);
+            if (top_isr == 0x1F || top_isr == 0x2F || top_isr == 0xFD) {
                 address_space_stl_le(current_cpu->as, 0xFEE000B0ULL, 0,
                                      MEMTXATTRS_UNSPECIFIED, NULL);
             }
-            prev_tpr[cur] = new_tpr;
+            /* Deliver any §4.2.35 queued Interrupt Pending vectors now unmasked */
+            for (int v = 255; v > (int)new_tpr; v--) {
+                if (s->intr_pending[cur][v]) {
+                    s->intr_pending[cur][v] = 0;
+                    address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
+                                         (uint32_t)cur << 24, MEMTXATTRS_UNSPECIFIED, NULL);
+                    address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
+                                         0x00004000U | (uint32_t)v, MEMTXATTRS_UNSPECIFIED, NULL);
+                }
+            }
         }
-        address_space_stl_le(current_cpu->as, 0xFEE00080ULL, (uint32_t)new_tpr,
-                             MEMTXATTRS_UNSPECIFIED, NULL);
     } else if (off == 0x0300) {
         /* CSR_SIMPL_ICR: if armed with an IPI vector (not 0x88D00 init), signal target CPU */
         uint8_t vec = (uint8_t)(val & 0xFF);
@@ -226,14 +279,23 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
                 cpu_interrupt(target, CPU_INTERRUPT_HARD);
             }
         }
-    } else if ((off >= 0x0700 && off < 0x0800) || (off >= 0x1800 && off < 0x2000)) {
-        /* CSR_HW_INTR_EOI_BASE (0x0700) / CBC Interrupt Clear (0x1800): mirror to LAPIC EOI */
-        if (off < 0x1000) {
-            s->csr_regs[cpu_idx][off >> 2] = 0;
-        }
+    } else if (off >= 0x0700 && off < 0x0800) {
+        /* CSR_HW_INTR_EOI_BASE (0x0700): Hardware Interrupt EOI -> mirror to LAPIC EOI */
+        s->csr_regs[cpu_idx][off >> 2] = 0;
         if (current_cpu && current_cpu->as) {
             address_space_stl_le(current_cpu->as, 0xFEE000B0ULL, 0,
                                  MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+    } else if (off >= 0x1800 && off < 0x2000 && (off & 7) == 0 &&
+               current_cpu && current_cpu->as) {
+        /* C-Bus II Interrupt Pending register (§4.2.35: 0x1800..0x1FF8):
+         * Writing 1 sets the Interrupt Pending bit independent of Interrupt Config;
+         * writing 0 clears a queued (masked) pending bit. */
+        uint8_t vec = (uint8_t)((off - 0x1800) >> 3);
+        if ((val & 1) != 0) {
+            cbus2_queue_or_deliver_vec(s, cpu_idx, vec, current_cpu->as);
+        } else {
+            s->intr_pending[cpu_idx][vec] = 0;
         }
     }
 }
@@ -374,7 +436,7 @@ static void cbus2_populate_rrd(uint8_t *buf, uint8_t num_cpus)
         stl_le_p(m + 4, 0x00000000U);               /* RAM base = 0 */
         stl_le_p(m + 8, 0x10000000U);               /* RAM length = 256 MiB */
         stl_le_p(m + 12, 0x00000000U);
-        stl_le_p(m + 16, 0xFE070000U);              /* Memory Board CSR phys base */
+        stl_le_p(m + 16, 0xFE100000U);              /* Memory Board CSR phys base (above 16 CPU CSRs) */
         stl_le_p(m + 20, 0x00004000U);              /* Memory Board CSR len = 16 KiB */
     }
     /* System CSR Board entry (matches HWCFG_SYSTEM_CSR_BOARD_TYPE = 0x7E -> SystemTimer @ +0x2000) */
