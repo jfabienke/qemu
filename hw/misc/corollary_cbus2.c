@@ -78,6 +78,7 @@ struct CorollaryCbus2State {
     uint32_t csr_regs[CBUS2_MAX_CPUS][0x400]; /* 4 KiB shadow per CPU */
     uint8_t intr_pending[CBUS2_MAX_CPUS][256]; /* §4.2.35 Interrupt Pending bits */
     bool bridge_inited;
+    bool sig_hi_probed;          /* OS probed 0xFFFEFFF0 (Windows NT 4.0 / 5.2 HAL) */
     bool ap_started[CBUS2_MAX_CPUS];
     bool lapic_inited[CBUS2_MAX_CPUS];
     uint8_t irq_vec[16];
@@ -88,6 +89,7 @@ struct CorollaryCbus2State {
     uint8_t gen;                 /* 1 = C-Bus I (CBC + port 0xF1 arb), 2 = C-Bus II */
     uint8_t ap1_hwid;            /* Hardware ID for NT CPU 1 on C-Bus I (default 5) */
     bool early_board;            /* Include ineligible early C-Bus I CPU board (hw_id=3) */
+    QEMUTimer *rrd_pg_timer;     /* Auto-exposes 0xE0000 RRD once CPU 0 enables paging */
     char *arb_fault;             /* "none", "unmapped", or "stuck" */
     CbusArbFaultMode arb_fault_mode;
     int8_t hw_id_to_vcpu[16];    /* Hardware board ID (0..15) -> QEMU vCPU index (-1=none) */
@@ -138,6 +140,18 @@ static int cbus2_highest_lapic_isr(AddressSpace *as)
     return -1;
 }
 
+static uint32_t cbus2_target_lapic_id(unsigned vcpu)
+{
+    CPUState *target = qemu_get_cpu(vcpu);
+    if (target) {
+        X86CPU *x86 = X86_CPU(target);
+        if (x86->apic_state) {
+            return (uint32_t)APIC_COMMON(x86->apic_state)->id;
+        }
+    }
+    return vcpu;
+}
+
 static void cbus2_queue_or_deliver_vec(CorollaryCbus2State *s, unsigned cpu_idx,
                                        uint8_t vec, AddressSpace *sender_as)
 {
@@ -153,7 +167,8 @@ static void cbus2_queue_or_deliver_vec(CorollaryCbus2State *s, unsigned cpu_idx,
     /* Unmasked: deliver immediately and auto-clear pending bit per §4.2.35 */
     s->intr_pending[cpu_idx][vec] = 0;
     address_space_stl_le(sender_as, 0xFEE00310ULL,
-                         (uint32_t)cpu_idx << 24, MEMTXATTRS_UNSPECIFIED, NULL);
+                         cbus2_target_lapic_id(cpu_idx) << 24,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
     address_space_stl_le(sender_as, 0xFEE00300ULL,
                          0x00004000U | vec, MEMTXATTRS_UNSPECIFIED, NULL);
 }
@@ -248,11 +263,25 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
     }
 
     /* Initialize each CPU's LAPIC on its first CSR write so bridged IOAPIC IRQs
-     * and IPIs are accepted by both BSP and APs (and mask LVT0 ExtINT). */
+     * and IPIs are accepted by both BSP and APs.
+     * On C-Bus II (gen==2), mask LVT0 ExtINT immediately (CBC owns all IRQs).
+     * On C-Bus I (gen==1, Intel 82489DX), preserve LVT0 ExtINT until CBC/bridge
+     * init (so OS/2 CAVERUN.PSD can run in 8259 PIC mode before SetAdvIntMode),
+     * and initialize BSP LAPIC_ID to 1 (2*cpu+1, leaving ID 0 for the 82489DX
+     * I/O Unit so CAVERUN.PSD's _ApicArbsync write of ICR=0x00000001 to dest=0
+     * does not inject vector 0x01 / TRAP 0001 into CPU 0!). */
     if (current_cpu && current_cpu->as) {
         unsigned cur = current_cpu->cpu_index;
         if (cur < CBUS2_MAX_CPUS && !s->lapic_inited[cur]) {
             s->lapic_inited[cur] = true;
+            if (s->gen == 1) {
+                X86CPU *x86 = X86_CPU(current_cpu);
+                if (x86->apic_state && APIC_COMMON(x86->apic_state)->id == cur) {
+                    address_space_stl_le(current_cpu->as, 0xFEE00020ULL,
+                                         ((cur * 2U) + 1U) << 24,
+                                         MEMTXATTRS_UNSPECIFIED, NULL);
+                }
+            }
             address_space_stl_le(current_cpu->as, 0xFEE000F0ULL, 0x000001FFU,
                                  MEMTXATTRS_UNSPECIFIED, NULL);
             address_space_stl_le(current_cpu->as, 0xFEE000E0ULL, 0xFFFFFFFFU,
@@ -260,14 +289,27 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
             address_space_stl_le(current_cpu->as, 0xFEE000D0ULL,
                                  (cur < 8) ? ((1U << cur) << 24) : 0U,
                                  MEMTXATTRS_UNSPECIFIED, NULL);
-            address_space_stl_le(current_cpu->as, 0xFEE00350ULL, 0x00010700U,
-                                 MEMTXATTRS_UNSPECIFIED, NULL);
+            if (s->gen != 1 || s->sig_hi_probed) {
+                address_space_stl_le(current_cpu->as, 0xFEE00350ULL, 0x00010700U,
+                                     MEMTXATTRS_UNSPECIFIED, NULL);
+            }
         }
     }
-    if (cpu_idx == 0 && off == 0x0800 && val == 0 && current_cpu && current_cpu->as) {
-        s->bridge_inited = true;
+    if (off >= 0x0200 && current_cpu && current_cpu->as) {
+        if (cpu_idx == 0 && off == 0x0800 && val == 0) {
+            s->bridge_inited = true;
+        }
+        /* Accessing CBC CSR registers (TPR/HWMap/IntrConfig/IntrReq/EOI at
+         * off >= 0x0200) enters CBC interrupt delivery mode (not 8259A PIC),
+         * so mask LVT0 ExtINT and clear any latched ExtINT IRR bit. */
         address_space_stl_le(current_cpu->as, 0xFEE00350ULL, 0x00010700U,
                              MEMTXATTRS_UNSPECIFIED, NULL);
+        X86CPU *x86 = X86_CPU(current_cpu);
+        if (x86->apic_state) {
+            APICCommonState *apic = APIC_COMMON(x86->apic_state);
+            apic->irr[0] &= ~1U;
+            apic_poll_irq(apic);
+        }
     }
 
     /* C-Bus I port 0xF1 arbitration CSR hooks (gen == 1):
@@ -415,6 +457,7 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
             uint32_t pin = 8;
             uint32_t cur = (uint32_t)current_cpu->cpu_index;
             uint32_t dest = (s->gen == 1 && cur < 8) ? ((1U << cur) << 24) : (cur << 24);
+            uint32_t redir_lo = (uint32_t)vec | ((s->gen == 1 && cur < 8) ? 0x00000800U : 0U);
             fprintf(stderr, "[cbus2-retarget] cur=%u irq=8(pin=8) vec=0x%02x\n",
                     cur, vec);
             address_space_stl_le(&address_space_memory, 0xFEC00000ULL,
@@ -424,7 +467,7 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
             address_space_stl_le(&address_space_memory, 0xFEC00000ULL,
                                  0x10U + pin * 2, MEMTXATTRS_UNSPECIFIED, NULL);
             address_space_stl_le(&address_space_memory, 0xFEC00010ULL,
-                                 vec, MEMTXATTRS_UNSPECIFIED, NULL);
+                                 redir_lo, MEMTXATTRS_UNSPECIFIED, NULL);
         }
     }
 
@@ -466,7 +509,8 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
                 if (s->intr_pending[cur][v]) {
                     s->intr_pending[cur][v] = 0;
                     address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
-                                         (uint32_t)cur << 24, MEMTXATTRS_UNSPECIFIED, NULL);
+                                         cbus2_target_lapic_id(cur) << 24,
+                                         MEMTXATTRS_UNSPECIFIED, NULL);
                     address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
                                          0x00004000U | (uint32_t)v, MEMTXATTRS_UNSPECIFIED, NULL);
                 }
@@ -555,19 +599,47 @@ static void cbus2_ioapic_proxy_write(void *opaque, hwaddr addr, uint64_t val,
     static uint32_t last_sel = 0;
     hwaddr off = addr & 0xFF;
     if (off == 0x00) {
-        /* QEMU i440FX routes PIT IRQ 0 -> IOAPIC pin 2 (reg 0x14/0x15) instead of pin 0 (0x10/0x11) */
+        /* QEMU i440FX routes PIT IRQ 0 -> IOAPIC pin 2 (reg 0x14/0x15) instead of
+         * pin 0 (0x10/0x11), whereas Corollary C-Bus I/II routes PIT IRQ 0 -> pin 0
+         * and 8259 cascade/NMI -> pin 2. Swap pin 0 <-> pin 2 cleanly so writing
+         * cascade/NMI on pin 2 never overwrites PIT IRQ 0! */
         uint32_t sel = (uint32_t)val;
         if (sel == 0x10 || sel == 0x11) {
             sel += 4;
+        } else if (sel == 0x14 || sel == 0x15) {
+            sel -= 4;
         }
         last_sel = sel;
         address_space_stl_le(&address_space_memory, 0xFEC00000ULL, sel,
                              MEMTXATTRS_UNSPECIFIED, NULL);
     } else if (off == 0x10) {
         uint32_t v = (uint32_t)val;
-        /* Do not route HALCBUS.DLL's pin-0 NMI (vector 0x02) onto PIT IRQ0 (pin 2)! */
-        if (last_sel == 0x14 && (v & 0xFF) == 0x02) {
-            v |= 0x00010000U; /* keep masked until PIT clock vector (0xEC) is written */
+        uint32_t deliv_mode = (v >> 8) & 7U;
+        if (last_sel >= 0x10 && (last_sel & 1) == 0) {
+            if (deliv_mode == 7U) {
+                /* 82489DX ExtINT passthrough (e.g. OS/2 CAVERUN.PSD MODE=8259):
+                 * keep the QEMU IOAPIC pin masked so it does not double-read
+                 * isa_pic alongside CPU 0's active LVT0 ExtINT path. */
+                v |= 0x00010000U;
+            } else if ((v & 0xFF) < 0x10) {
+                /* Keep invalid x86 exception vectors (< 0x10, e.g. cascade 0x00
+                 * or NMI 0x02) masked so they never trigger #DE/#NMI. */
+                v |= 0x00010000U;
+            } else if (!(v & 0x00010000U) && current_cpu && current_cpu->as) {
+                /* Once the OS switches to 82489DX Symmetric IOAPIC mode by
+                 * unmasking a real non-ExtINT vector (>= 0x10), mask LVT0 ExtINT
+                 * on the programming CPU and clear any latched ExtINT bit
+                 * (irr[0] bit 0) so legacy 8259A PIC vectors (or stale intno=-1
+                 * / #GP(0xFFFA)) cannot fire after switching to IOAPIC! */
+                address_space_stl_le(current_cpu->as, 0xFEE00350ULL, 0x00010700U,
+                                     MEMTXATTRS_UNSPECIFIED, NULL);
+                X86CPU *x86 = X86_CPU(current_cpu);
+                if (x86->apic_state) {
+                    APICCommonState *apic = APIC_COMMON(x86->apic_state);
+                    apic->irr[0] &= ~1U;
+                    apic_poll_irq(apic);
+                }
+            }
         }
         static int ilog = 0;
         if (ilog < 40) {
@@ -586,6 +658,21 @@ static const MemoryRegionOps cbus2_ioapic_proxy_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static void cbus2_rrd_pg_poll(void *opaque)
+{
+    CorollaryCbus2State *s = opaque;
+    if (s->rrd_rom_sys.enabled) {
+        return;
+    }
+    CPUState *cpu0 = qemu_get_cpu(0);
+    if (cpu0 && (X86_CPU(cpu0)->env.cr[0] & CR0_PG_MASK)) {
+        memory_region_set_enabled(&s->rrd_rom_sys, true);
+        fprintf(stderr, "[cbus%u] CR0.PG=1 detected: exposed 0xE0000 RRD ROM\n", s->gen);
+        return;
+    }
+    timer_mod(s->rrd_pg_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 50);
+}
+
 static uint64_t cbus2_sig_hi_read(void *opaque, hwaddr addr, unsigned size)
 {
     static const uint8_t sig[16] = "Corollary\0\0\0\0\0\0";
@@ -594,6 +681,7 @@ static uint64_t cbus2_sig_hi_read(void *opaque, hwaddr addr, unsigned size)
      * Corollary signature (0xFFFEFFF0), BIOS POST is finished; expose RRD at
      * 0xE0000 above PAM shadow RAM so stock SeaBIOS boots read RRD cleanly. */
     if (current_cpu && (X86_CPU(current_cpu)->env.cr[0] & CR0_PG_MASK)) {
+        s->sig_hi_probed = true;
         if (!s->rrd_rom_sys.enabled) {
             memory_region_set_enabled(&s->rrd_rom_sys, true);
         }
@@ -684,29 +772,14 @@ static void cbus2_populate_rrd(CorollaryCbus2State *s, uint8_t *buf)
         stl_le_p(buf + off + 4, extid_size);
         off += 8;
 
-        /* Record 0: Broadcast / System CSR (0x0F) */
-        {
-            uint8_t *e = buf + off + (rec++) * 24;
-            stl_le_p(e + 0, 0x0000000FU);
-            stl_le_p(e + 4, (uint32_t)(CBUS2_CSR_PHYS + 0x0FU * 0x10000U));
-            stl_le_p(e + 8, 0x00010000U);
-            stl_le_p(e + 12, 0x00000000U);
-        }
-        /* Record 1: BSP CPU 0 */
+        /* Record 0: BSP CPU 0 (MUST be index 0! OS/2 CAVERUN.PSD indexes
+         * _CbusExtIDTable[cpu_num] directly in _IrqEOI to test bit 6 = 0x40!) */
         {
             uint8_t *e = buf + off + (rec++) * 24;
             stl_le_p(e + 0, 0x80U | 0U);
             stl_le_p(e + 4, (uint32_t)CBUS2_CSR_PHYS);
             stl_le_p(e + 8, 0x00010000U);
             stl_le_p(e + 12, 0x00000048U); /* bit 6 (0x40) = advanced intr ctl, bit 3 = I/O bridge */
-        }
-        /* Optional ineligible early C-Bus I CPU board (hw_id=3, bit 6 == 0) */
-        if (s->early_board) {
-            uint8_t *e = buf + off + (rec++) * 24;
-            stl_le_p(e + 0, 0x80U | 3U);
-            stl_le_p(e + 4, (uint32_t)(CBUS2_CSR_PHYS + 3U * 0x10000U));
-            stl_le_p(e + 8, 0x00010000U);
-            stl_le_p(e + 12, 0x00000000U); /* NO bit 6 -> must be filtered by Cbus1TopologyMap! */
         }
         /* Eligible APs (CPU k -> non-matching hw_id = vcpu_to_hwid[k]) */
         for (uint8_t k = 1; k < n; k++) {
@@ -716,6 +789,22 @@ static void cbus2_populate_rrd(CorollaryCbus2State *s, uint8_t *buf)
             stl_le_p(e + 4, (uint32_t)(CBUS2_CSR_PHYS + (uint32_t)hid * 0x10000U));
             stl_le_p(e + 8, 0x00010000U);
             stl_le_p(e + 12, 0x00000040U); /* bit 6 = eligible AP */
+        }
+        /* Optional ineligible early C-Bus I CPU board (hw_id=3, bit 6 == 0) */
+        if (s->early_board) {
+            uint8_t *e = buf + off + (rec++) * 24;
+            stl_le_p(e + 0, 0x80U | 3U);
+            stl_le_p(e + 4, (uint32_t)(CBUS2_CSR_PHYS + 3U * 0x10000U));
+            stl_le_p(e + 8, 0x00010000U);
+            stl_le_p(e + 12, 0x00000000U); /* NO bit 6 -> must be filtered! */
+        }
+        /* Broadcast / System CSR (0x0F) */
+        {
+            uint8_t *e = buf + off + (rec++) * 24;
+            stl_le_p(e + 0, 0x0000000FU);
+            stl_le_p(e + 4, (uint32_t)(CBUS2_CSR_PHYS + 0x0FU * 0x10000U));
+            stl_le_p(e + 8, 0x00010000U);
+            stl_le_p(e + 12, 0x00000000U);
         }
         /* Memory board */
         {
@@ -1348,6 +1437,7 @@ static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
     memory_region_set_enabled(&s->rrd_rom_sys, false);
     memory_region_add_subregion_overlap(get_system_memory(), CBUS2_RRD_PHYS,
                                         &s->rrd_rom_sys, 100);
+    s->rrd_pg_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, cbus2_rrd_pg_poll, s);
     /* Expose 16-byte "Corollary" signature at 0xFFFEFFF0 (top-of-4GB ROM shadow)
      * as an MMIO read-only region for HALCBUS.DLL Step 3 scan without overlapping
      * fabiBIOS's LZMA payload or requiring 4 KiB RAM alignment. */
@@ -1437,6 +1527,7 @@ static void corollary_cbus2_reset(DeviceState *dev)
     memset(s->csr_regs, 0, sizeof(s->csr_regs));
     memset(s->intr_pending, 0, sizeof(s->intr_pending));
     s->bridge_inited = false;
+    s->sig_hi_probed = false;
     memset(s->ap_started, 0, sizeof(s->ap_started));
     memset(s->lapic_inited, 0, sizeof(s->lapic_inited));
     memset(s->irq_vec, 0, sizeof(s->irq_vec));
@@ -1448,6 +1539,10 @@ static void corollary_cbus2_reset(DeviceState *dev)
     s->arb_len = 0;
     s->arb_pos = 0;
     s->arb_armed = false;
+    memory_region_set_enabled(&s->rrd_rom_sys, false);
+    if (s->rrd_pg_timer) {
+        timer_mod(s->rrd_pg_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 50);
+    }
     if (s->gen == 1) {
         if (s->arb_fault_mode == CBUS_ARB_FAULT_UNMAPPED) {
             s->arb_queue[s->arb_len++] = 9; /* Unmapped hardware ID */
