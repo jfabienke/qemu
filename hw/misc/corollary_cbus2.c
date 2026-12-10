@@ -281,6 +281,10 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
                                          ((cur * 2U) + 1U) << 24,
                                          MEMTXATTRS_UNSPECIFIED, NULL);
                 }
+                /* Now that CPU 0's LAPIC ID is moved off 0 (so IOAPIC MSIs no
+                 * longer target 0xFEE00000), expose the 82489DX I/O Unit proxy
+                 * at 0xFEE00000..0xFEE0001F for HALCBUS.DLL / CAVERUN.PSD. */
+                memory_region_set_enabled(&s->i82489dx_io_proxy, true);
             }
             address_space_stl_le(current_cpu->as, 0xFEE000F0ULL, 0x000001FFU,
                                  MEMTXATTRS_UNSPECIFIED, NULL);
@@ -1462,15 +1466,17 @@ static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion(get_system_memory(), CBUS2_CSR_PHYS - 0x02820000ULL,
                                 &s->ioapic_proxy);
 
-    /* On C-Bus I (Intel 82489DX discrete APIC), stock NT 4.0 HALCBUS.DLL accesses
-     * the integrated I/O Unit IOREGSEL/IOWIN at 0xFEE00000 (+0x00/+0x10) — the
-     * reserved lower 32 bytes of the 0xFEE00000 LAPIC page. Overlay only those
-     * 32 bytes above apic-msi (prio 0x1000) so +0x20..+0xFFF stay Local APIC. */
+    /* On C-Bus I (Intel 82489DX discrete APIC), stock NT 4.0 HALCBUS.DLL and
+     * OS/2 CAVERUN.PSD access the integrated I/O Unit IOREGSEL/IOWIN at
+     * 0xFEE00000 (+0x00/+0x10). Keep it disabled until the guest enters C-Bus I
+     * CSR mode (which moves CPU 0's LAPIC ID off 0) so standard MPS/ACPI OSes
+     * using IOAPIC 0xFEC00000 -> CPU 0 MSI (0xFEE00000) are never shadowed. */
     if (s->gen == 1) {
         memory_region_init_io(&s->i82489dx_io_proxy, OBJECT(dev), &cbus2_ioapic_proxy_ops, s,
                               "cbus1-82489dx-io-proxy", 0x20);
         memory_region_add_subregion_overlap(get_system_memory(), 0xFEE00000ULL,
                                             &s->i82489dx_io_proxy, 0x2000);
+        memory_region_set_enabled(&s->i82489dx_io_proxy, false);
     }
 
     memory_region_init_io(&s->cpuid_io, OBJECT(dev), &cbus2_cpuid_ops, s,
@@ -1548,6 +1554,7 @@ static void corollary_cbus2_reset(DeviceState *dev)
         timer_mod(s->rrd_pg_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 50);
     }
     if (s->gen == 1) {
+        memory_region_set_enabled(&s->i82489dx_io_proxy, false);
         if (s->arb_fault_mode == CBUS_ARB_FAULT_UNMAPPED) {
             s->arb_queue[s->arb_len++] = 9; /* Unmapped hardware ID */
         } else if (s->arb_fault_mode == CBUS_ARB_FAULT_STUCK) {
