@@ -32,6 +32,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(CorollaryCbus2State, COROLLARY_CBUS2)
 #define CBUS2_EISA_SLOT0_IO 0x0C80
 #define CBUS2_EISA_SLOT1_IO 0x1C80
 #define CBUS2_EISA_FIFO_SZ  4096
+#define CBUS2_MCA_FIFO_SZ   4096
+#define CBUS2_MCA_DEVA_IO   0x2400
+#define CBUS2_MCA_DEVB_IO   0x2410
+
+typedef struct CbusMcaDmaChan {
+    uint32_t addr;    /* 24-bit physical address (0x00FFFFFF) */
+    uint16_t count;   /* 16-bit transfer count - 1 */
+    uint8_t  mode;    /* bit2=xfer, bit3=dir(1=to-RAM), bit6=16-bit */
+    bool     masked;
+} CbusMcaDmaChan;
 
 typedef enum CbusLegacyBusType {
     CBUS_LEGACY_ISA = 0,
@@ -50,6 +60,14 @@ struct CorollaryCbus2State {
     MemoryRegion eisa_slot0_io;
     MemoryRegion eisa_slot1_io;
     qemu_irq eisa_irq_line;
+    /* MCA virtual silicon regions & state */
+    MemoryRegion mca_dma_func_io;
+    MemoryRegion mca_dma_exec_io;
+    MemoryRegion mca_pos_sel_io;
+    MemoryRegion mca_pos_regs_io;
+    MemoryRegion mca_deva_io;
+    MemoryRegion mca_devb_io;
+    qemu_irq mca_irq_line;
     uint32_t csr_regs[CBUS2_MAX_CPUS][0x400]; /* 4 KiB shadow per CPU */
     uint8_t intr_pending[CBUS2_MAX_CPUS][256]; /* §4.2.35 Interrupt Pending bits */
     bool bridge_inited;
@@ -60,12 +78,25 @@ struct CorollaryCbus2State {
     char *legacy_bus;
     CbusLegacyBusType legacy_bus_type;
     uint8_t eisa_irq;
+    uint8_t mca_irq;
     /* EISA Slot 1 virtual 24-bit bus-master DMA/IRQ test adapter state */
     uint8_t eisa_ctrl;
     uint8_t eisa_status;
     uint32_t eisa_dma_addr; /* Hardware-masked to 24 bits (0x00FFFFFF) */
     uint16_t eisa_dma_len;
     uint8_t eisa_fifo[CBUS2_EISA_FIFO_SZ];
+    /* MCA POS + Extended DMA + Dual-Adapter Shared-IRQ state */
+    uint8_t mca_slot_sel;
+    uint16_t mca_pos_subaddr;
+    bool mca_pos_ext_active;
+    CbusMcaDmaChan mca_dma[8];
+    uint8_t mca_dma_func;
+    uint8_t mca_dma_byte_idx;
+    uint8_t mca_deva_status;
+    uint8_t mca_devb_status;
+    bool mca_deva_irq;
+    bool mca_devb_irq;
+    uint8_t mca_fifo[CBUS2_MCA_FIFO_SZ];
 };
 
 static int cbus2_highest_lapic_isr(AddressSpace *as)
@@ -661,6 +692,305 @@ static const MemoryRegionOps cbus2_eisa_slot1_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
+/* ======================================================================
+ * MCA Virtual Silicon (POS 0x96/0x100..0x107, Extended DMA 0x18/0x1A,
+ * and Dual Adapters at 0x2400 / 0x2410 Sharing Wire-OR Level IRQ)
+ * ====================================================================== */
+
+static void cbus2_mca_update_irq(CorollaryCbus2State *s)
+{
+    if (s->mca_irq_line) {
+        int level = (s->mca_deva_irq || s->mca_devb_irq) ? 1 : 0;
+        qemu_set_irq(s->mca_irq_line, level);
+    }
+}
+
+static uint64_t cbus2_mca_pos_sel_read(void *opaque, hwaddr addr, unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    return s->mca_slot_sel;
+}
+
+static void cbus2_mca_pos_sel_write(void *opaque, hwaddr addr, uint64_t val,
+                                    unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    s->mca_slot_sel = (uint8_t)(val & 0xFFU);
+    s->mca_pos_subaddr = 0;
+    s->mca_pos_ext_active = false;
+}
+
+static const MemoryRegionOps cbus2_mca_pos_sel_ops = {
+    .read = cbus2_mca_pos_sel_read,
+    .write = cbus2_mca_pos_sel_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+};
+
+static uint64_t cbus2_mca_pos_regs_read(void *opaque, hwaddr addr, unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    static const uint8_t ext0[16] = "MCA0-POS-EXT-OK!";
+    static const uint8_t ext1[16] = "MCA1-POS-EXT-OK!";
+    uint64_t v = 0;
+
+    if ((s->mca_slot_sel & 0x08U) == 0) {
+        return (size == 1) ? 0xFFULL : 0xFFFFFFFFULL;
+    }
+    uint8_t slot = s->mca_slot_sel & 0x07U;
+    uint8_t base0[6] = { 0x01, 0x72, 0x01, s->mca_irq, 0x20, 0x05 };
+    uint8_t base1[6] = { 0x02, 0x72, 0x01, s->mca_irq, 0x21, 0x00 };
+
+    for (unsigned i = 0; i < size; i++) {
+        hwaddr r = addr + i;
+        uint8_t b = 0xFFU;
+        if (slot == 0 || slot == 1) {
+            const uint8_t *base = (slot == 0) ? base0 : base1;
+            const uint8_t *ext  = (slot == 0) ? ext0 : ext1;
+            if (r == 3 && s->mca_pos_ext_active) {
+                uint32_t idx = (uint32_t)s->mca_pos_subaddr * 2U;
+                b = (idx < 16U) ? ext[idx] : 0x00U;
+            } else if (r == 4 && s->mca_pos_ext_active) {
+                uint32_t idx = (uint32_t)s->mca_pos_subaddr * 2U + 1U;
+                b = (idx < 16U) ? ext[idx] : 0x00U;
+            } else if (r < 6) {
+                b = base[r];
+            } else if (r == 6) {
+                b = (uint8_t)(s->mca_pos_subaddr & 0xFFU);
+            } else if (r == 7) {
+                b = (uint8_t)((s->mca_pos_subaddr >> 8) & 0xFFU);
+            }
+        }
+        v |= (uint64_t)b << (i * 8);
+    }
+    return v;
+}
+
+static void cbus2_mca_pos_regs_write(void *opaque, hwaddr addr, uint64_t val,
+                                     unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    if ((s->mca_slot_sel & 0x08U) == 0) {
+        return;
+    }
+    for (unsigned i = 0; i < size; i++) {
+        hwaddr r = addr + i;
+        uint8_t b = (uint8_t)((val >> (i * 8)) & 0xFFU);
+        if (r == 6) {
+            s->mca_pos_subaddr = (s->mca_pos_subaddr & 0xFF00U) | b;
+            s->mca_pos_ext_active = true;
+        } else if (r == 7) {
+            s->mca_pos_subaddr = (s->mca_pos_subaddr & 0x00FFU) | ((uint16_t)b << 8);
+            s->mca_pos_ext_active = true;
+        }
+    }
+}
+
+static const MemoryRegionOps cbus2_mca_pos_regs_ops = {
+    .read = cbus2_mca_pos_regs_read,
+    .write = cbus2_mca_pos_regs_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 2 },
+};
+
+static uint64_t cbus2_mca_dma_func_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return 0xFF;
+}
+
+static void cbus2_mca_dma_func_write(void *opaque, hwaddr addr, uint64_t val,
+                                     unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    uint8_t f = (uint8_t)(val & 0xFFU);
+    uint8_t cmd = f & 0xF0U;
+    uint8_t ch = f & 0x07U;
+
+    s->mca_dma_func = f;
+    s->mca_dma_byte_idx = 0;
+
+    if (cmd == 0x90U) {
+        s->mca_dma[ch].masked = true;
+    } else if (cmd == 0xA0U) {
+        s->mca_dma[ch].masked = false;
+    }
+}
+
+static const MemoryRegionOps cbus2_mca_dma_func_ops = {
+    .read = cbus2_mca_dma_func_read,
+    .write = cbus2_mca_dma_func_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+};
+
+static uint64_t cbus2_mca_dma_exec_read(void *opaque, hwaddr addr, unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    uint8_t cmd = s->mca_dma_func & 0xF0U;
+    uint8_t ch = s->mca_dma_func & 0x07U;
+    uint8_t b = 0xFFU;
+
+    if (cmd == 0x50U) {
+        if (s->mca_dma_byte_idx == 0) {
+            b = (uint8_t)(s->mca_dma[ch].count & 0xFFU);
+            s->mca_dma_byte_idx = 1;
+        } else {
+            b = (uint8_t)((s->mca_dma[ch].count >> 8) & 0xFFU);
+            s->mca_dma_byte_idx = 0;
+        }
+    }
+    return b;
+}
+
+static void cbus2_mca_dma_exec_write(void *opaque, hwaddr addr, uint64_t val,
+                                     unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    uint8_t cmd = s->mca_dma_func & 0xF0U;
+    uint8_t ch = s->mca_dma_func & 0x07U;
+    uint8_t b = (uint8_t)(val & 0xFFU);
+
+    if (cmd == 0x20U) {
+        /* 3-byte 24-bit physical memory address */
+        if (s->mca_dma_byte_idx == 0) {
+            s->mca_dma[ch].addr = (s->mca_dma[ch].addr & 0x00FFFF00U) | b;
+            s->mca_dma_byte_idx = 1;
+        } else if (s->mca_dma_byte_idx == 1) {
+            s->mca_dma[ch].addr = (s->mca_dma[ch].addr & 0x00FF00FFU) | ((uint32_t)b << 8);
+            s->mca_dma_byte_idx = 2;
+        } else {
+            s->mca_dma[ch].addr = (s->mca_dma[ch].addr & 0x0000FFFFU) | ((uint32_t)b << 16);
+            s->mca_dma_byte_idx = 0;
+        }
+        s->mca_dma[ch].addr &= 0x00FFFFFFU;
+    } else if (cmd == 0x40U) {
+        /* 2-byte transfer count */
+        if (s->mca_dma_byte_idx == 0) {
+            s->mca_dma[ch].count = (s->mca_dma[ch].count & 0xFF00U) | b;
+            s->mca_dma_byte_idx = 1;
+        } else {
+            s->mca_dma[ch].count = (s->mca_dma[ch].count & 0x00FFU) | ((uint16_t)b << 8);
+            s->mca_dma_byte_idx = 0;
+        }
+    } else if (cmd == 0x70U) {
+        s->mca_dma[ch].mode = b;
+    }
+}
+
+static const MemoryRegionOps cbus2_mca_dma_exec_ops = {
+    .read = cbus2_mca_dma_exec_read,
+    .write = cbus2_mca_dma_exec_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+};
+
+/* MCA Adapter A (Slot 0, 0x2400): Subordinate MCA DMA ch 5 + Shared Level IRQ 11 */
+static uint64_t cbus2_mca_deva_read(void *opaque, hwaddr addr, unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    if (addr == 0) {
+        return s->mca_deva_status | (s->mca_deva_irq ? 0x80U : 0x00U);
+    }
+    return 0xFFU;
+}
+
+static void cbus2_mca_deva_write(void *opaque, hwaddr addr, uint64_t val,
+                                 unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    uint8_t b = (uint8_t)(val & 0xFFU);
+    if (addr != 0) {
+        return;
+    }
+    if (b == 0x01U || b == 0x03U) {
+        /* Trigger MCA Extended Subordinate DMA on channel 5 */
+        CbusMcaDmaChan *ch = &s->mca_dma[5];
+        if (!ch->masked && (ch->mode & 0x04U) != 0) {
+            bool is_word = (ch->mode & 0x40U) != 0;
+            bool to_ram  = (ch->mode & 0x08U) != 0;
+            uint32_t units = (uint32_t)ch->count + 1U;
+            uint32_t bytes = is_word ? (units << 1) : units;
+            if (bytes > CBUS2_MCA_FIFO_SZ) {
+                bytes = CBUS2_MCA_FIFO_SZ;
+            }
+            uint32_t paddr = ch->addr & 0x00FFFFFFU;
+            if (!to_ram) {
+                uint8_t tmp[CBUS2_MCA_FIFO_SZ];
+                address_space_read(&address_space_memory, paddr,
+                                   MEMTXATTRS_UNSPECIFIED, tmp, bytes);
+                for (uint32_t k = 0; k < bytes; k++) {
+                    s->mca_fifo[k] = tmp[k] ^ 0x5AU;
+                }
+                s->mca_deva_status |= 0x01U;
+                fprintf(stderr, "[cbus2-mca] DMA5 WRITE paddr=0x%06x bytes=%u word=%d\n",
+                        paddr, bytes, is_word ? 1 : 0);
+            } else {
+                address_space_write(&address_space_memory, paddr,
+                                    MEMTXATTRS_UNSPECIFIED, s->mca_fifo, bytes);
+                s->mca_deva_status |= 0x02U;
+                fprintf(stderr, "[cbus2-mca] DMA5 READ  paddr=0x%06x bytes=%u word=%d\n",
+                        paddr, bytes, is_word ? 1 : 0);
+            }
+            /* b==0x03 simulates partial transfer leaving exact half residual for HalReadDmaCounter */
+            if (b == 0x03U && units >= 2U) {
+                ch->count = (uint16_t)((units / 2U) - 1U);
+            } else {
+                ch->count = 0xFFFFU; /* terminal count -> (count + 1) & 0xFFFF == 0 */
+            }
+            s->mca_deva_irq = true;
+            cbus2_mca_update_irq(s);
+        }
+    } else if (b == 0x10U) {
+        s->mca_deva_irq = true;
+        cbus2_mca_update_irq(s);
+    } else if (b == 0x80U) {
+        s->mca_deva_irq = false;
+        cbus2_mca_update_irq(s);
+    }
+}
+
+static const MemoryRegionOps cbus2_mca_deva_ops = {
+    .read = cbus2_mca_deva_read,
+    .write = cbus2_mca_deva_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+};
+
+/* MCA Adapter B (Slot 1, 0x2410): Shared Level-Triggered IRQ 11 Peer */
+static uint64_t cbus2_mca_devb_read(void *opaque, hwaddr addr, unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    if (addr == 0) {
+        return s->mca_devb_status | (s->mca_devb_irq ? 0x80U : 0x00U);
+    }
+    return 0xFFU;
+}
+
+static void cbus2_mca_devb_write(void *opaque, hwaddr addr, uint64_t val,
+                                 unsigned size)
+{
+    CorollaryCbus2State *s = opaque;
+    uint8_t b = (uint8_t)(val & 0xFFU);
+    if (addr != 0) {
+        return;
+    }
+    if (b == 0x10U) {
+        s->mca_devb_status |= 0x01U;
+        s->mca_devb_irq = true;
+        cbus2_mca_update_irq(s);
+    } else if (b == 0x80U) {
+        s->mca_devb_irq = false;
+        cbus2_mca_update_irq(s);
+    }
+}
+
+static const MemoryRegionOps cbus2_mca_devb_ops = {
+    .read = cbus2_mca_devb_read,
+    .write = cbus2_mca_devb_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+};
+
 static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
 {
     CorollaryCbus2State *s = COROLLARY_CBUS2(dev);
@@ -724,6 +1054,26 @@ static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
         memory_region_init_io(&s->eisa_slot1_io, OBJECT(dev), &cbus2_eisa_slot1_ops, s,
                               "cbus2-eisa-slot1", 16);
         isa_register_ioport(isadev, &s->eisa_slot1_io, CBUS2_EISA_SLOT1_IO);
+    } else if (s->legacy_bus_type == CBUS_LEGACY_MCA) {
+        s->mca_irq_line = isa_get_irq(isadev, s->mca_irq);
+        memory_region_init_io(&s->mca_dma_func_io, OBJECT(dev), &cbus2_mca_dma_func_ops, s,
+                              "cbus2-mca-dma-func", 1);
+        isa_register_ioport(isadev, &s->mca_dma_func_io, 0x0018);
+        memory_region_init_io(&s->mca_dma_exec_io, OBJECT(dev), &cbus2_mca_dma_exec_ops, s,
+                              "cbus2-mca-dma-exec", 1);
+        isa_register_ioport(isadev, &s->mca_dma_exec_io, 0x001A);
+        memory_region_init_io(&s->mca_pos_sel_io, OBJECT(dev), &cbus2_mca_pos_sel_ops, s,
+                              "cbus2-mca-pos-sel", 1);
+        isa_register_ioport(isadev, &s->mca_pos_sel_io, 0x0096);
+        memory_region_init_io(&s->mca_pos_regs_io, OBJECT(dev), &cbus2_mca_pos_regs_ops, s,
+                              "cbus2-mca-pos-regs", 8);
+        isa_register_ioport(isadev, &s->mca_pos_regs_io, 0x0100);
+        memory_region_init_io(&s->mca_deva_io, OBJECT(dev), &cbus2_mca_deva_ops, s,
+                              "cbus2-mca-deva", 16);
+        isa_register_ioport(isadev, &s->mca_deva_io, CBUS2_MCA_DEVA_IO);
+        memory_region_init_io(&s->mca_devb_io, OBJECT(dev), &cbus2_mca_devb_ops, s,
+                              "cbus2-mca-devb", 16);
+        isa_register_ioport(isadev, &s->mca_devb_io, CBUS2_MCA_DEVB_IO);
     }
 }
 
@@ -731,6 +1081,7 @@ static const Property corollary_cbus2_properties[] = {
     DEFINE_PROP_UINT8("cpus", CorollaryCbus2State, num_cpus, 2),
     DEFINE_PROP_STRING("legacy-bus", CorollaryCbus2State, legacy_bus),
     DEFINE_PROP_UINT8("eisa-irq", CorollaryCbus2State, eisa_irq, 10),
+    DEFINE_PROP_UINT8("mca-irq", CorollaryCbus2State, mca_irq, 11),
 };
 
 static void corollary_cbus2_reset(DeviceState *dev)
@@ -750,6 +1101,23 @@ static void corollary_cbus2_reset(DeviceState *dev)
     memset(s->eisa_fifo, 0, sizeof(s->eisa_fifo));
     if (s->eisa_irq_line) {
         qemu_set_irq(s->eisa_irq_line, 0);
+    }
+    s->mca_slot_sel = 0;
+    s->mca_pos_subaddr = 0;
+    s->mca_pos_ext_active = false;
+    memset(s->mca_dma, 0, sizeof(s->mca_dma));
+    for (int i = 0; i < 8; i++) {
+        s->mca_dma[i].masked = true;
+    }
+    s->mca_dma_func = 0;
+    s->mca_dma_byte_idx = 0;
+    s->mca_deva_status = 0;
+    s->mca_devb_status = 0;
+    s->mca_deva_irq = false;
+    s->mca_devb_irq = false;
+    memset(s->mca_fifo, 0, sizeof(s->mca_fifo));
+    if (s->mca_irq_line) {
+        qemu_set_irq(s->mca_irq_line, 0);
     }
     if (s->rrd_rom_sys.enabled) {
         memory_region_set_enabled(&s->rrd_rom_sys, false);
