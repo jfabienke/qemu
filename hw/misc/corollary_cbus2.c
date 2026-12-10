@@ -49,6 +49,12 @@ typedef enum CbusLegacyBusType {
     CBUS_LEGACY_MCA = 2,
 } CbusLegacyBusType;
 
+typedef enum CbusArbFaultMode {
+    CBUS_ARB_FAULT_NONE = 0,
+    CBUS_ARB_FAULT_UNMAPPED = 1,
+    CBUS_ARB_FAULT_STUCK = 2,
+} CbusArbFaultMode;
+
 struct CorollaryCbus2State {
     ISADevice parent_obj;
     MemoryRegion rrd_rom;
@@ -78,6 +84,17 @@ struct CorollaryCbus2State {
     uint8_t bridge_pin[CBUS2_MAX_CPUS][16];     /* Per-(bridge,irq) IOAPIC pin, 0xFF=none */
     int16_t ioapic_pin_owner[24];               /* -1=free, else (bridge<<4)|irq */
     uint8_t num_cpus;
+    uint8_t gen;                 /* 1 = C-Bus I (CBC + port 0xF1 arb), 2 = C-Bus II */
+    uint8_t ap1_hwid;            /* Hardware ID for NT CPU 1 on C-Bus I (default 5) */
+    bool early_board;            /* Include ineligible early C-Bus I CPU board (hw_id=3) */
+    char *arb_fault;             /* "none", "unmapped", or "stuck" */
+    CbusArbFaultMode arb_fault_mode;
+    int8_t hw_id_to_vcpu[16];    /* Hardware board ID (0..15) -> QEMU vCPU index (-1=none) */
+    uint8_t vcpu_to_hwid[CBUS2_MAX_CPUS];
+    uint8_t arb_queue[16];
+    uint8_t arb_len;
+    uint8_t arb_pos;
+    bool arb_armed;
     char *legacy_bus;
     CbusLegacyBusType legacy_bus_type;
     uint8_t eisa_irq;
@@ -168,6 +185,10 @@ static uint64_t cbus2_csr_read(void *opaque, hwaddr addr, unsigned size)
     uint32_t val = 0;
 
     if (off == 0x2000) {
+        if (s->gen == 1) {
+            fprintf(stderr, "[cbus1] WARNING: unexpected read of C-Bus II timer +0x2000\n");
+            return 0;
+        }
         /* C-Bus II System Timer (spec §4.2.36): free-running monotonic counter */
         return (uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 100);
     }
@@ -248,40 +269,59 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
                              MEMTXATTRS_UNSPECIFIED, NULL);
     }
 
-    /* Cbus2StartupAp: after bridge init, HALCBUS.DLL writes cpu=N off=0x0000 val=0
-     * after setting 40:67h warm-reset vector. Deliver a real LAPIC SIPI to wake
-     * AP cpu_idx (1, 2, 3...) straight into HALCBUS.DLL's real-mode trampoline! */
-    if (s->bridge_inited && cpu_idx >= 1 && cpu_idx < s->num_cpus &&
-        off == 0x0000 && val == 0 && !s->ap_started[cpu_idx] &&
-        current_cpu && current_cpu->as) {
-        s->ap_started[cpu_idx] = true;
-        uint16_t warm_ip = address_space_lduw_le(&address_space_memory, 0x0467ULL,
-                                                 MEMTXATTRS_UNSPECIFIED, NULL);
-        uint16_t warm_cs = address_space_lduw_le(&address_space_memory, 0x0469ULL,
-                                                 MEMTXATTRS_UNSPECIFIED, NULL);
-        uint32_t phys = ((uint32_t)warm_cs << 4) + (uint32_t)warm_ip;
-        /* Write a 5-byte real-mode `jmp far warm_cs:warm_ip` trampoline at 0x9E000
-         * (unused conventional RAM just below EBDA — NEVER 0x03000 which is inside HALCBUS.DLL!)
-         * so Intel LAPIC SIPI (vec=0x9E -> 9E00:0000) lands at exact 40:67h offset! */
-        uint8_t jmp_far[5] = {
-            0xEA,
-            (uint8_t)(warm_ip & 0xFF), (uint8_t)(warm_ip >> 8),
-            (uint8_t)(warm_cs & 0xFF), (uint8_t)(warm_cs >> 8),
-        };
-        address_space_write(&address_space_memory, 0x0009E000ULL,
-                            MEMTXATTRS_UNSPECIFIED, jmp_far, 5);
-        fprintf(stderr, "[cbus2] Cbus2StartupAp cpu=%u -> 40:67h=%04x:%04x (phys=0x%05x, SIPI=0x9E)\n",
-                cpu_idx, warm_cs, warm_ip, phys);
-        /* Send canonical INIT + SIPI sequence so APs parked in CLI;HLT by
-         * BIOS POST (e.g. SeaBIOS) enter wait-for-SIPI before jumping to 9E00:0000. */
-        address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
-                             (uint32_t)cpu_idx << 24, MEMTXATTRS_UNSPECIFIED, NULL);
-        address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
-                             0x00004500U, MEMTXATTRS_UNSPECIFIED, NULL);
-        address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
-                             (uint32_t)cpu_idx << 24, MEMTXATTRS_UNSPECIFIED, NULL);
-        address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
-                             0x0000469EU, MEMTXATTRS_UNSPECIFIED, NULL);
+    /* C-Bus I port 0xF1 arbitration CSR hooks (gen == 1):
+     *   Broadcast/System CSR (hw_id 0x0F) + 0x0008 = ArbSignal (arms port 0xF1)
+     *   Responder CSR (hw_id N)           + 0x000C = ArbReset  (advances arb queue) */
+    if (s->gen == 1) {
+        if (cpu_idx == 0x0F && off == 0x0008 && (val & 0xFFU) == 0x01U) {
+            s->arb_armed = true;
+            fprintf(stderr, "[cbus1-arb] signal armed (pos=%u/%u)\n", s->arb_pos, s->arb_len);
+        } else if (off == 0x000C && (val & 0xFFU) == 0x01U) {
+            uint8_t expected = (s->arb_pos < s->arb_len) ? s->arb_queue[s->arb_pos] : 0;
+            fprintf(stderr, "[cbus1-arb] reset hw_id=%u (expected=%u, fault=%d)\n",
+                    cpu_idx, expected, (int)s->arb_fault_mode);
+            if (s->arb_armed && s->arb_pos < s->arb_len && expected == cpu_idx &&
+                s->arb_fault_mode != CBUS_ARB_FAULT_STUCK) {
+                s->arb_pos++;
+            }
+        }
+    }
+
+    /* AP startup via CSR + 0x0000:
+     *   C-Bus II (gen==2): write 0 to CSR[vcpu]+0x0000
+     *   C-Bus I  (gen==1): write 1 (ApStartCsrValue) to CSR[hw_id]+0x0000 -> translate hw_id->vcpu! */
+    if (s->bridge_inited && off == 0x0000 && current_cpu && current_cpu->as) {
+        bool trigger = (s->gen == 1) ? ((val & 0xFFU) == 0x01U) : (val == 0);
+        int target_vcpu = (s->gen == 1) ? (int)s->hw_id_to_vcpu[cpu_idx] : (int)cpu_idx;
+        if (trigger && s->gen == 1 && target_vcpu < 0 && cpu_idx != 0x0F) {
+            fprintf(stderr, "[cbus1] ERROR: attempted AP wakeup of ineligible hw_id=%u\n", cpu_idx);
+        }
+        if (trigger && target_vcpu >= 1 && target_vcpu < s->num_cpus &&
+            !s->ap_started[target_vcpu]) {
+            s->ap_started[target_vcpu] = true;
+            uint16_t warm_ip = address_space_lduw_le(&address_space_memory, 0x0467ULL,
+                                                     MEMTXATTRS_UNSPECIFIED, NULL);
+            uint16_t warm_cs = address_space_lduw_le(&address_space_memory, 0x0469ULL,
+                                                     MEMTXATTRS_UNSPECIFIED, NULL);
+            uint32_t phys = ((uint32_t)warm_cs << 4) + (uint32_t)warm_ip;
+            uint8_t jmp_far[5] = {
+                0xEA,
+                (uint8_t)(warm_ip & 0xFF), (uint8_t)(warm_ip >> 8),
+                (uint8_t)(warm_cs & 0xFF), (uint8_t)(warm_cs >> 8),
+            };
+            address_space_write(&address_space_memory, 0x0009E000ULL,
+                                MEMTXATTRS_UNSPECIFIED, jmp_far, 5);
+            fprintf(stderr, "[cbus%u] StartupAp hw_id=%u -> vcpu=%d 40:67h=%04x:%04x (phys=0x%05x, SIPI=0x9E)\n",
+                    s->gen, cpu_idx, target_vcpu, warm_cs, warm_ip, phys);
+            address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
+                                 (uint32_t)target_vcpu << 24, MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
+                                 0x00004500U, MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
+                                 (uint32_t)target_vcpu << 24, MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
+                                 0x0000469EU, MEMTXATTRS_UNSPECIFIED, NULL);
+        }
     }
 
     /* C-Bus II CBC Hardware Interrupt Map (spec §4.2.30: 0x0600..0x0678, 16 IRQs x 8 bytes) -> IOAPIC
@@ -370,29 +410,36 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
         }
     }
 
-    /* C-Bus II Interrupt Request registers (spec §4.2.34: 0x1000..0x17F8, 8 bytes/vec):
-     * Writing non-zero to CSR[cpu_idx] + 0x1000 + vec*8 queues or delivers `vec` to `cpu_idx`. */
+    /* C-Bus Interrupt Request registers (0x1000..0x17F8, 8 bytes/vec):
+     * On C-Bus I, CSR window index is hardware board ID -> translate to QEMU vCPU! */
     if (off >= 0x1000 && off < 0x1800 && (off & 7) == 0 && (val & 1) != 0 &&
         current_cpu && current_cpu->as) {
         uint8_t vec = (uint8_t)((off - 0x1000) >> 3);
-        cbus2_queue_or_deliver_vec(s, cpu_idx, vec, current_cpu->as);
+        int target_vcpu = (s->gen == 1) ? (int)s->hw_id_to_vcpu[cpu_idx] : (int)cpu_idx;
+        if (target_vcpu >= 0) {
+            if (s->gen == 1 && vec == 0xEF) {
+                static int ipilog = 0;
+                if (ipilog < 40) {
+                    ipilog++;
+                    fprintf(stderr, "[cbus1-ipi] src_vcpu=%u -> dst_hwid=%u(vcpu=%d) vec=0x%02x\n",
+                            current_cpu->cpu_index, cpu_idx, target_vcpu, vec);
+                }
+            }
+            cbus2_queue_or_deliver_vec(s, (unsigned)target_vcpu, vec, current_cpu->as);
+        }
     }
 
     if (off == 0x0200 && current_cpu && current_cpu->as) {
-        /* C-Bus II Task Priority (0x0200) -> mirror to LAPIC TPR (0xFEE00080).
-         * On real C-Bus II CBC hardware (§4.2.35), software/IPI vectors (0x1F APC,
-         * 0x2F DPC, 0xFD IPI) auto-clear their Interrupt Pending bit upon delivery
-         * and have NO explicit EOI register write.
-         * Only pulse LAPIC EOI when the HIGHEST in-service LAPIC ISR vector is
-         * one of those auto-EOI vectors (never blindly on every TPR drop, which
-         * would prematurely acknowledge an outer nested hardware IRQ!). */
+        /* C-Bus Task Priority (0x0200) -> mirror to LAPIC TPR (0xFEE00080).
+         * Software/IPI vectors (0x1F APC, 0x2F DPC, 0xEF C-Bus I IPI, 0xFD C-Bus II IPI)
+         * auto-clear on delivery and have no explicit EOI register write. */
         unsigned cur = current_cpu->cpu_index;
         uint8_t new_tpr = (uint8_t)(val & 0xFF);
         address_space_stl_le(current_cpu->as, 0xFEE00080ULL, (uint32_t)new_tpr,
                              MEMTXATTRS_UNSPECIFIED, NULL);
         if (cur < CBUS2_MAX_CPUS) {
             int top_isr = cbus2_highest_lapic_isr(current_cpu->as);
-            if (top_isr == 0x1F || top_isr == 0x2F || top_isr == 0xFD) {
+            if (top_isr == 0x1F || top_isr == 0x2F || top_isr == 0xEF || top_isr == 0xFD) {
                 address_space_stl_le(current_cpu->as, 0xFEE000B0ULL, 0,
                                      MEMTXATTRS_UNSPECIFIED, NULL);
             }
@@ -450,7 +497,19 @@ static const MemoryRegionOps cbus2_csr_ops = {
 
 static uint64_t cbus2_cpuid_read(void *opaque, hwaddr addr, unsigned size)
 {
+    CorollaryCbus2State *s = opaque;
     CPUState *cs = current_cpu;
+    if (s->gen == 1) {
+        if (s->arb_armed) {
+            uint8_t id = (s->arb_pos < s->arb_len) ? (s->arb_queue[s->arb_pos] & 0x0FU) : 0U;
+            fprintf(stderr, "[cbus1-arb] IN 0xF1 -> 0x%x (pos=%u/%u)\n", id, s->arb_pos, s->arb_len);
+            if (id == 0) {
+                s->arb_armed = false;
+            }
+            return id;
+        }
+        return (cs && cs->cpu_index < CBUS2_MAX_CPUS) ? (s->vcpu_to_hwid[cs->cpu_index] & 0x0FU) : 0;
+    }
     return cs ? (cs->cpu_index & 0x0F) : 0;
 }
 
@@ -540,11 +599,49 @@ static const MemoryRegionOps cbus2_sig_hi_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-static void cbus2_populate_rrd(uint8_t *buf, uint8_t num_cpus)
+static void cbus2_setup_hwid_map(CorollaryCbus2State *s)
+{
+    for (int i = 0; i < 16; i++) {
+        s->hw_id_to_vcpu[i] = -1;
+    }
+    for (int i = 0; i < CBUS2_MAX_CPUS; i++) {
+        s->vcpu_to_hwid[i] = (uint8_t)i;
+    }
+
+    if (s->gen == 1) {
+        uint8_t ap1 = (s->ap1_hwid >= 1 && s->ap1_hwid <= 14 && s->ap1_hwid != 3)
+                      ? s->ap1_hwid : 5;
+        s->hw_id_to_vcpu[0] = 0;
+        s->vcpu_to_hwid[0] = 0;
+        for (uint8_t k = 1; k < s->num_cpus && k < CBUS2_MAX_CPUS; k++) {
+            uint8_t hid = (k == 1) ? ap1 : (uint8_t)((ap1 + k) & 0x0EU);
+            if (hid == 0 || hid == 3 || hid == 0x0F) {
+                hid = (uint8_t)(k + 6);
+            }
+            s->hw_id_to_vcpu[hid] = (int8_t)k;
+            s->vcpu_to_hwid[k] = hid;
+        }
+    } else {
+        for (uint8_t i = 0; i < s->num_cpus && i < CBUS2_MAX_CPUS; i++) {
+            s->hw_id_to_vcpu[i] = (int8_t)i;
+            s->vcpu_to_hwid[i] = i;
+        }
+    }
+}
+
+static void cbus2_populate_rrd(CorollaryCbus2State *s, uint8_t *buf)
 {
     static const char copyright[] =
         "Copyright(C) Corollary, Inc. 1991. All Rights Reserved";
     uint32_t off = 0;
+    uint8_t n = s->num_cpus;
+
+    if (n < 1) {
+        n = 1;
+    }
+    if (n > CBUS2_MAX_CPUS) {
+        n = CBUS2_MAX_CPUS;
+    }
 
     memset(buf, 0, CBUS2_RRD_SIZE);
     memcpy(buf + 0x0040, copyright, sizeof(copyright));
@@ -555,14 +652,92 @@ static void cbus2_populate_rrd(uint8_t *buf, uint8_t num_cpus)
     stl_le_p(buf + off + 4, 0);
     off += 8;
 
-    /* TLV 1: ExtID Info Table (0x01BADCAB, 24-byte entries: N CPUs + 1 Memory + 1 System CSR + 0x7F) */
-    uint8_t n = num_cpus;
-    if (n < 1) {
-        n = 1;
+    if (s->gen == 1) {
+        /* C-Bus I ExtID Info Table:
+         *   [0] System/Broadcast CSR (BoardType 0x0F -> 0xFE0F0000)
+         *   [1] BSP CPU 0 (hw_id=0, Entry[3] & 0x40 set)
+         *   [opt] Ineligible early CPU board (hw_id=3, Entry[3] & 0x40 == 0)
+         *   [..] Eligible APs with non-matching hw_id (e.g. CPU 1 -> hw_id=5 @ 0xFE050000)
+         *   [..] Memory board + 0x7F sentinel */
+        uint32_t rec = 0;
+        uint32_t total = 1U + (uint32_t)n + (s->early_board ? 1U : 0U) + 2U;
+        uint32_t extid_size = total * 24U;
+        stl_le_p(buf + off + 0, 0x01BADCABU);
+        stl_le_p(buf + off + 4, extid_size);
+        off += 8;
+
+        /* Record 0: Broadcast / System CSR (0x0F) */
+        {
+            uint8_t *e = buf + off + (rec++) * 24;
+            stl_le_p(e + 0, 0x0000000FU);
+            stl_le_p(e + 4, (uint32_t)(CBUS2_CSR_PHYS + 0x0FU * 0x10000U));
+            stl_le_p(e + 8, 0x00010000U);
+            stl_le_p(e + 12, 0x00000000U);
+        }
+        /* Record 1: BSP CPU 0 */
+        {
+            uint8_t *e = buf + off + (rec++) * 24;
+            stl_le_p(e + 0, 0x80U | 0U);
+            stl_le_p(e + 4, (uint32_t)CBUS2_CSR_PHYS);
+            stl_le_p(e + 8, 0x00010000U);
+            stl_le_p(e + 12, 0x00000048U); /* bit 6 (0x40) = advanced intr ctl, bit 3 = I/O bridge */
+        }
+        /* Optional ineligible early C-Bus I CPU board (hw_id=3, bit 6 == 0) */
+        if (s->early_board) {
+            uint8_t *e = buf + off + (rec++) * 24;
+            stl_le_p(e + 0, 0x80U | 3U);
+            stl_le_p(e + 4, (uint32_t)(CBUS2_CSR_PHYS + 3U * 0x10000U));
+            stl_le_p(e + 8, 0x00010000U);
+            stl_le_p(e + 12, 0x00000000U); /* NO bit 6 -> must be filtered by Cbus1TopologyMap! */
+        }
+        /* Eligible APs (CPU k -> non-matching hw_id = vcpu_to_hwid[k]) */
+        for (uint8_t k = 1; k < n; k++) {
+            uint8_t hid = s->vcpu_to_hwid[k];
+            uint8_t *e = buf + off + (rec++) * 24;
+            stl_le_p(e + 0, 0x80U | hid);
+            stl_le_p(e + 4, (uint32_t)(CBUS2_CSR_PHYS + (uint32_t)hid * 0x10000U));
+            stl_le_p(e + 8, 0x00010000U);
+            stl_le_p(e + 12, 0x00000040U); /* bit 6 = eligible AP */
+        }
+        /* Memory board */
+        {
+            uint8_t *m = buf + off + (rec++) * 24;
+            stl_le_p(m + 0, 0x00090010U);
+            stl_le_p(m + 4, 0x00000000U);
+            stl_le_p(m + 8, 0x10000000U);
+            stl_le_p(m + 12, 0x00000000U);
+            stl_le_p(m + 16, 0xFE100000U);
+            stl_le_p(m + 20, 0x00004000U);
+        }
+        stl_le_p(buf + off + (rec++) * 24, 0x7FU);
+        off += extid_size;
+
+        /* C-Bus I ExtCfg Info Table (0xDEEDCAFE, 0x80 bytes) */
+        stl_le_p(buf + off + 0, 0xDEEDCAFEU);
+        stl_le_p(buf + off + 4, 0x80);
+        off += 8;
+        stl_le_p(buf + off + 0x08, 0x00100000U); /* ResetVectorPhys */
+        buf[off + 0x10] = 0x00;                  /* BspBoardType = 0 */
+        buf[off + 0x11] = 0x01;                  /* Enable base memory region */
+        stl_le_p(buf + off + 0x14, 0x00000000U); /* ApStartCsrOffset = +0x0000 */
+        stl_le_p(buf + off + 0x18, 0x00000001U); /* ApStartCsrValue  = 0x01 */
+        stl_le_p(buf + off + 0x1C, 0x00000004U); /* ApCsrInitOffset  = +0x0004 */
+        stl_le_p(buf + off + 0x20, 0x00000001U); /* ApCsrInitValue   = 0x01 */
+        stl_le_p(buf + off + 0x24, 0x00000008U); /* ArbSignalOffset  = +0x0008 */
+        stl_le_p(buf + off + 0x28, 0x00000001U); /* ArbSignalValue   = 0x01 */
+        stl_le_p(buf + off + 0x2C, 0x0000000CU); /* ArbResetOffset   = +0x000C */
+        stl_le_p(buf + off + 0x30, 0x00000001U); /* ArbResetValue    = 0x01 */
+        stl_le_p(buf + off + 0x64, 0x00000002U); /* CBUS_GEN_FLAG_CBUS1 (0x02) */
+        stl_le_p(buf + off + 0x68, 0x00000024U); /* CBUS_FEATURE_CBC_EXTENDED (0x24) */
+        stl_le_p(buf + off + 0x6C, 0x0000000FU); /* SystemCsrBoardType = 15 & max arb retries = 15 */
+        off += 0x80;
+
+        stl_le_p(buf + off + 0, 0);
+        stl_le_p(buf + off + 4, 0);
+        return;
     }
-    if (n > CBUS2_MAX_CPUS) {
-        n = CBUS2_MAX_CPUS;
-    }
+
+    /* C-Bus II TLV 1: ExtID Info Table (0x01BADCAB, 24-byte entries: N CPUs + 1 Memory + 1 System CSR + 0x7F) */
     uint32_t extid_size = (uint32_t)(n + 3) * 24U;
     stl_le_p(buf + off + 0, 0x01BADCABU);
     stl_le_p(buf + off + 4, extid_size);
@@ -1110,6 +1285,23 @@ static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
     CorollaryCbus2State *s = COROLLARY_CBUS2(dev);
     ISADevice *isadev = ISA_DEVICE(dev);
 
+    if (s->gen != 1 && s->gen != 2) {
+        error_setg(errp, "Invalid gen %u (expected 1 or 2)", s->gen);
+        return;
+    }
+
+    if (!s->arb_fault || strcmp(s->arb_fault, "none") == 0) {
+        s->arb_fault_mode = CBUS_ARB_FAULT_NONE;
+    } else if (strcmp(s->arb_fault, "unmapped") == 0) {
+        s->arb_fault_mode = CBUS_ARB_FAULT_UNMAPPED;
+    } else if (strcmp(s->arb_fault, "stuck") == 0) {
+        s->arb_fault_mode = CBUS_ARB_FAULT_STUCK;
+    } else {
+        error_setg(errp, "Invalid arb-fault '%s' (expected none, unmapped, or stuck)",
+                   s->arb_fault);
+        return;
+    }
+
     if (!s->legacy_bus || strcmp(s->legacy_bus, "isa") == 0) {
         s->legacy_bus_type = CBUS_LEGACY_ISA;
     } else if (strcmp(s->legacy_bus, "eisa") == 0) {
@@ -1122,12 +1314,14 @@ static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    cbus2_setup_hwid_map(s);
+
     memory_region_init_ram(&s->rrd_rom, OBJECT(dev), "cbus2-rrd",
                            CBUS2_RRD_SIZE, errp);
     if (*errp) {
         return;
     }
-    cbus2_populate_rrd(memory_region_get_ram_ptr(&s->rrd_rom), s->num_cpus);
+    cbus2_populate_rrd(s, memory_region_get_ram_ptr(&s->rrd_rom));
     memory_region_set_readonly(&s->rrd_rom, true);
     memory_region_add_subregion_overlap(isa_address_space(isadev), CBUS2_RRD_PHYS,
                                         &s->rrd_rom, 100);
@@ -1198,6 +1392,10 @@ static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
 
 static const Property corollary_cbus2_properties[] = {
     DEFINE_PROP_UINT8("cpus", CorollaryCbus2State, num_cpus, 2),
+    DEFINE_PROP_UINT8("gen", CorollaryCbus2State, gen, 2),
+    DEFINE_PROP_UINT8("ap1-hwid", CorollaryCbus2State, ap1_hwid, 5),
+    DEFINE_PROP_BOOL("early-board", CorollaryCbus2State, early_board, false),
+    DEFINE_PROP_STRING("arb-fault", CorollaryCbus2State, arb_fault),
     DEFINE_PROP_STRING("legacy-bus", CorollaryCbus2State, legacy_bus),
     DEFINE_PROP_UINT8("eisa-irq", CorollaryCbus2State, eisa_irq, 10),
     DEFINE_PROP_UINT8("mca-irq", CorollaryCbus2State, mca_irq, 11),
@@ -1217,6 +1415,23 @@ static void corollary_cbus2_reset(DeviceState *dev)
     memset(s->bridge_pin, 0xFF, sizeof(s->bridge_pin));
     for (int p = 0; p < 24; p++) {
         s->ioapic_pin_owner[p] = -1;
+    }
+    s->arb_len = 0;
+    s->arb_pos = 0;
+    s->arb_armed = false;
+    if (s->gen == 1) {
+        if (s->arb_fault_mode == CBUS_ARB_FAULT_UNMAPPED) {
+            s->arb_queue[s->arb_len++] = 9; /* Unmapped hardware ID */
+        } else if (s->arb_fault_mode == CBUS_ARB_FAULT_STUCK) {
+            s->arb_queue[s->arb_len++] = s->vcpu_to_hwid[1]; /* Never clears on reset */
+        } else {
+            if (s->early_board) {
+                s->arb_queue[s->arb_len++] = 3; /* Filtered early CPU board responds first */
+            }
+            for (uint8_t k = 1; k < s->num_cpus && k < CBUS2_MAX_CPUS; k++) {
+                s->arb_queue[s->arb_len++] = s->vcpu_to_hwid[k];
+            }
+        }
     }
     s->eisa_ctrl = 0x01;
     s->eisa_status = 0;
