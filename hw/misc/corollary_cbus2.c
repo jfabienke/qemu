@@ -62,6 +62,7 @@ struct CorollaryCbus2State {
     MemoryRegion rrd_hi;
     MemoryRegion csr_mmio;
     MemoryRegion ioapic_proxy;
+    MemoryRegion i82489dx_io_proxy;
     MemoryRegion cpuid_io;
     MemoryRegion eisa_slot0_io;
     MemoryRegion eisa_slot1_io;
@@ -288,9 +289,14 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
     }
 
     /* AP startup via CSR + 0x0000:
-     *   C-Bus II (gen==2): write 0 to CSR[vcpu]+0x0000
-     *   C-Bus I  (gen==1): write 1 (ApStartCsrValue) to CSR[hw_id]+0x0000 -> translate hw_id->vcpu! */
-    if (s->bridge_inited && off == 0x0000 && current_cpu && current_cpu->as) {
+     *   C-Bus II (gen==2): write 0 to CSR[vcpu]+0x0000 after CBC bridge init
+     *   C-Bus I  (gen==1): write 1 (ApStartCsrValue) to CSR[hw_id]+0x0000 -> translate hw_id->vcpu!
+     *   Note: stock NT 4.0 C-Bus I programs the local APIC at 0xFEE00000 directly
+     *   without touching CSR+0x0800, so allow gen==1 AP release once port 0xF1
+     *   arbitration has completed (arb_pos >= arb_len) in addition to bridge_inited. */
+    bool ap_start_ready = s->bridge_inited ||
+                          (s->gen == 1 && s->arb_len > 0 && s->arb_pos >= s->arb_len);
+    if (ap_start_ready && off == 0x0000 && current_cpu && current_cpu->as) {
         bool trigger = (s->gen == 1) ? ((val & 0xFFU) == 0x01U) : (val == 0);
         int target_vcpu = (s->gen == 1) ? (int)s->hw_id_to_vcpu[cpu_idx] : (int)cpu_idx;
         if (trigger && s->gen == 1 && target_vcpu < 0 && cpu_idx != 0x0F) {
@@ -313,14 +319,20 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
                                 MEMTXATTRS_UNSPECIFIED, jmp_far, 5);
             fprintf(stderr, "[cbus%u] StartupAp hw_id=%u -> vcpu=%d 40:67h=%04x:%04x (phys=0x%05x, SIPI=0x9E)\n",
                     s->gen, cpu_idx, target_vcpu, warm_cs, warm_ip, phys);
-            address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
-                                 (uint32_t)target_vcpu << 24, MEMTXATTRS_UNSPECIFIED, NULL);
-            address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
-                                 0x00004500U, MEMTXATTRS_UNSPECIFIED, NULL);
-            address_space_stl_le(current_cpu->as, 0xFEE00310ULL,
-                                 (uint32_t)target_vcpu << 24, MEMTXATTRS_UNSPECIFIED, NULL);
-            address_space_stl_le(current_cpu->as, 0xFEE00300ULL,
-                                 0x0000469EU, MEMTXATTRS_UNSPECIFIED, NULL);
+            /* Deliver INIT + SIPI directly to target_vcpu rather than routing by
+             * physical APIC ID through 0xFEE00300/0x310. On C-Bus I, stock NT 4.0
+             * (FUN_800200ac) reprograms CPU 0's LAPIC_ID to 1 (2*cpu+1), which
+             * would collide with vCPU 1's reset APIC ID of 1 and reset CPU 0! */
+            CPUState *target = qemu_get_cpu(target_vcpu);
+            if (target) {
+                X86CPU *x86 = X86_CPU(target);
+                if (x86->apic_state) {
+                    APICCommonState *apic = APIC_COMMON(x86->apic_state);
+                    apic->sipi_vector = 0x9E;
+                    cpu_interrupt(target, CPU_INTERRUPT_INIT);
+                    cpu_interrupt(target, CPU_INTERRUPT_SIPI);
+                }
+            }
         }
     }
 
@@ -362,10 +374,15 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
         }
 
         if (pin < 24) {
-            uint32_t dest = current_cpu ? ((uint32_t)current_cpu->cpu_index << 24) : 0;
+            uint32_t cur = current_cpu ? (uint32_t)current_cpu->cpu_index : 0;
+            bool use_logical = (s->gen == 1 && cur < 8);
+            uint32_t dest = use_logical ? ((1U << cur) << 24) : (cur << 24);
             uint32_t redir_lo = 0x00010000U; /* masked by default */
             if (mode != 0 && vec >= 0x10) {
                 redir_lo = vec;
+                if (use_logical) {
+                    redir_lo |= 0x00000800U; /* Logical dest avoids 0xFEE00000 82489DX overlay */
+                }
                 if (mode == 5 || mode == 6) {
                     redir_lo |= 0x00008000U; /* IOAPIC level-triggered */
                 }
@@ -396,9 +413,10 @@ static void cbus2_csr_write(void *opaque, hwaddr addr, uint64_t val,
         uint8_t vec = (uint8_t)((off - 0x0800) >> 3);
         if (s->irq_vec[8] == vec && vec >= 0x10) {
             uint32_t pin = 8;
-            uint32_t dest = (uint32_t)current_cpu->cpu_index << 24;
+            uint32_t cur = (uint32_t)current_cpu->cpu_index;
+            uint32_t dest = (s->gen == 1 && cur < 8) ? ((1U << cur) << 24) : (cur << 24);
             fprintf(stderr, "[cbus2-retarget] cur=%u irq=8(pin=8) vec=0x%02x\n",
-                    current_cpu->cpu_index, vec);
+                    cur, vec);
             address_space_stl_le(&address_space_memory, 0xFEC00000ULL,
                                  0x10U + pin * 2 + 1, MEMTXATTRS_UNSPECIFIED, NULL);
             address_space_stl_le(&address_space_memory, 0xFEC00010ULL,
@@ -1349,6 +1367,17 @@ static void corollary_cbus2_realize(DeviceState *dev, Error **errp)
                           "cbus2-ioapic-proxy", 0x1000);
     memory_region_add_subregion(get_system_memory(), CBUS2_CSR_PHYS - 0x02820000ULL,
                                 &s->ioapic_proxy);
+
+    /* On C-Bus I (Intel 82489DX discrete APIC), stock NT 4.0 HALCBUS.DLL accesses
+     * the integrated I/O Unit IOREGSEL/IOWIN at 0xFEE00000 (+0x00/+0x10) — the
+     * reserved lower 32 bytes of the 0xFEE00000 LAPIC page. Overlay only those
+     * 32 bytes above apic-msi (prio 0x1000) so +0x20..+0xFFF stay Local APIC. */
+    if (s->gen == 1) {
+        memory_region_init_io(&s->i82489dx_io_proxy, OBJECT(dev), &cbus2_ioapic_proxy_ops, s,
+                              "cbus1-82489dx-io-proxy", 0x20);
+        memory_region_add_subregion_overlap(get_system_memory(), 0xFEE00000ULL,
+                                            &s->i82489dx_io_proxy, 0x2000);
+    }
 
     memory_region_init_io(&s->cpuid_io, OBJECT(dev), &cbus2_cpuid_ops, s,
                           "cbus2-cpuid", 1);
