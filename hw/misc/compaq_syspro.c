@@ -77,8 +77,12 @@ struct CompaqSysproState {
 
     /* Configuration properties */
     char *mode_str;         /* "amp" or "smp" */
+    char *model_str;        /* optional: "systempro", "systempro-xl", "proliant-2000", "proliant-4000", "proliant-4500" */
     bool is_smp;            /* false = AMP (Type 1), true = TriFlex SMP (Type 2) */
     uint8_t num_cpus;       /* 2 (AMP) or 2..4 (TriFlex SMP) */
+    uint8_t eisa_id2;       /* 0x01 (AMP) or 0x15 (CPQ15xx TriFlex) */
+    uint8_t eisa_id3;       /* 0x01=SystemPro/XL, 0x09=ProLiant 4000, 0x19=ProLiant 2000, 0x29=ProLiant 4500 */
+    const char *model_name;
 
     /* EISA IDs & AMP processor control ports */
     MemoryRegion eisa_slot0_io;    /* 0x0C80..0x0C84 */
@@ -89,9 +93,11 @@ struct CompaqSysproState {
 
     /* TriFlex SMP ports (mode=smp) */
     MemoryRegion triflex_mode_io;  /* 0x0C67 */
+    MemoryRegion triflex_cfg6d_io; /* 0x0C6D (ProLiant system board config latch) */
     MemoryRegion triflex_cpuid_io; /* 0x0C70..0x0C71 (0x0C70=WHO_AM_I, 0x0C71=slot ID) */
     MemoryRegion triflex_proxy_io; /* 0x0C74..0x0C77 */
-    MemoryRegion triflex_dist_io;  /* 0x0CB0..0x0CCF */
+    MemoryRegion triflex_cfg94_io; /* 0x0C94..0x0C98 (ProLiant memory/cache config latches) */
+    MemoryRegion triflex_dist_io;  /* 0x0CB0..0x0CCF (per-CPU Distributed Interrupt Controller) */
     MemoryRegion triflex_ipi_io;   /* 0x0CD0..0x0CD3 */
 
     /* Per-CPU local PIC / PIT overlays for TriFlex SMP (cpu == 0 passes through) */
@@ -113,11 +119,13 @@ struct CompaqSysproState {
 
     /* TriFlex SMP state */
     uint8_t triflex_mode;
+    uint8_t cfg_0c6d;
+    uint8_t cfg_0c94[5];    /* 0x0C94..0x0C98 */
     uint8_t proxy_cpu;
     uint16_t proxy_port;
     uint8_t logical_id[SYSPRO_MAX_CPUS];
     uint8_t ipi_pending[SYSPRO_MAX_CPUS];
-    uint8_t dist_regs[0x20];
+    uint8_t dist_regs[SYSPRO_MAX_CPUS][0x20];
     SysproLocalPic ap_pic[SYSPRO_MAX_CPUS];
 
     /* Common AP startup tracking */
@@ -520,17 +528,12 @@ static const MemoryRegionOps syspro_pit_ops = {
 static uint64_t syspro_slot0_id_read(void *opaque, hwaddr addr, unsigned size)
 {
     CompaqSysproState *s = opaque;
-    /* AMP: CPQ0101 (0E 11 01 01) | TriFlex SMP: CPQ1501 (<=2 CPUs) / CPQ1509 (3..4 CPUs) */
+    /* AMP: CPQ0101 | TriFlex SMP: CPQ1501 (XL), CPQ1509 (PL4000), CPQ1519 (PL2000), CPQ1529 (PL4500) */
     uint8_t id[5];
     id[0] = 0x0E;
     id[1] = 0x11;
-    if (!s->is_smp) {
-        id[2] = 0x01;
-        id[3] = 0x01;
-    } else {
-        id[2] = 0x15;
-        id[3] = (s->num_cpus > 2) ? 0x09 : 0x01;
-    }
+    id[2] = s->eisa_id2;
+    id[3] = s->eisa_id3;
     id[4] = 0x01; /* EISA board enabled */
     return addr < 5 ? id[addr] : 0xFF;
 }
@@ -729,6 +732,46 @@ static void syspro_triflex_deliver_ipi_cpu(CompaqSysproState *s, unsigned cpu, u
     }
 }
 
+static uint64_t syspro_cfg6d_read(void *opaque, hwaddr addr, unsigned size)
+{
+    CompaqSysproState *s = opaque;
+    return s->cfg_0c6d;
+}
+
+static void syspro_cfg6d_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    CompaqSysproState *s = opaque;
+    s->cfg_0c6d = (uint8_t)val;
+}
+
+static const MemoryRegionOps syspro_cfg6d_ops = {
+    .read = syspro_cfg6d_read,
+    .write = syspro_cfg6d_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+};
+
+static uint64_t syspro_cfg94_read(void *opaque, hwaddr addr, unsigned size)
+{
+    CompaqSysproState *s = opaque;
+    return addr < sizeof(s->cfg_0c94) ? s->cfg_0c94[addr] : 0xFF;
+}
+
+static void syspro_cfg94_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    CompaqSysproState *s = opaque;
+    if (addr < sizeof(s->cfg_0c94)) {
+        s->cfg_0c94[addr] = (uint8_t)val;
+    }
+}
+
+static const MemoryRegionOps syspro_cfg94_ops = {
+    .read = syspro_cfg94_read,
+    .write = syspro_cfg94_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+};
+
 static void syspro_triflex_proxy_exec_write(CompaqSysproState *s, uint8_t cpu, uint16_t port, uint8_t data)
 {
     if (port == 0x0C6A && cpu >= 1 && cpu < s->num_cpus) {
@@ -741,10 +784,23 @@ static void syspro_triflex_proxy_exec_write(CompaqSysproState *s, uint8_t cpu, u
         if (data & 0x01) {
             syspro_triflex_deliver_ipi_cpu(s, cpu, 13);
         }
+        if (data & 0x02) {
+            s->ipi_pending[cpu] = 0;
+            if (cpu == 0) {
+                qemu_set_irq(s->irq13, 0);
+            }
+        }
+        s->dist_regs[cpu][0x18] = data;
+    } else if (port >= 0x0CB0 && port <= 0x0CCF && cpu < s->num_cpus) {
+        s->dist_regs[cpu][port - 0x0CB0] = data;
+    } else if (cpu == 0 && (port == 0x20 || port == 0x21)) {
+        syspro_orig_io_write(&s->orig_pic_m, port - 0x20, data, 1);
+    } else if (cpu == 0 && (port == 0xA0 || port == 0xA1)) {
+        syspro_orig_io_write(&s->orig_pic_s, port - 0xA0, data, 1);
     } else if (cpu == 0 && port >= 0x40 && port <= 0x43) {
         syspro_orig_io_write(&s->orig_pit, port - 0x40, data, 1);
-    } else if (cpu == 0 && port == 0x61) {
-        address_space_stb(&address_space_io, 0x61, data, MEMTXATTRS_UNSPECIFIED, NULL);
+    } else if (cpu == 0 && ((port >= 0x48 && port <= 0x4B) || port == 0x61)) {
+        address_space_stb(&address_space_io, port, data, MEMTXATTRS_UNSPECIFIED, NULL);
     }
 }
 
@@ -756,19 +812,49 @@ static uint64_t syspro_triflex_proxy_read(void *opaque, hwaddr addr, unsigned si
     }
     if (addr == 3) {
         /* Proxy 8-bit read from (s->proxy_cpu, s->proxy_port) */
+        uint8_t cpu = s->proxy_cpu;
         uint16_t port = s->proxy_port;
-        if (port == 0x0C6A && s->proxy_cpu < s->num_cpus) {
-            if (s->proxy_cpu == 0) {
+        if (port == 0x0C6A && cpu < s->num_cpus) {
+            if (cpu == 0) {
                 return s->p1_ctrl;
             }
             /* Bit 3 (0x08) = SLEEP before AP wakeup, 0x04 active after wakeup (PROLIANT.PSD checks bit 3) */
-            return s->ap_started[s->proxy_cpu] ? 0x04 : 0x09;
+            return s->ap_started[cpu] ? 0x04 : 0x09;
         }
-        if (s->proxy_cpu == 0 && port >= 0x40 && port <= 0x43) {
+        if (port >= 0x0CB0 && port <= 0x0CCF && cpu < s->num_cpus) {
+            uint8_t v = s->dist_regs[cpu][port - 0x0CB0];
+            if (port == 0x0CC8) {
+                v = (v & 0xFE) | (s->ipi_pending[cpu] ? 1 : 0);
+            }
+            return v;
+        }
+        if (cpu == 0 && (port == 0x20 || port == 0x21)) {
+            /* Used by NT 4.0 HALSP.DLL KeQueryPerformanceCounter to inspect BSP PIC IMR */
+            return syspro_orig_io_read(&s->orig_pic_m, port - 0x20, 1);
+        }
+        if (cpu == 0 && (port == 0xA0 || port == 0xA1)) {
+            return syspro_orig_io_read(&s->orig_pic_s, port - 0xA0, 1);
+        }
+        if (cpu == 0 && port >= 0x40 && port <= 0x43) {
             return syspro_orig_io_read(&s->orig_pit, port - 0x40, 1);
         }
-        if (s->proxy_cpu == 0 && port == 0x61) {
-            return address_space_ldub(&address_space_io, 0x61, MEMTXATTRS_UNSPECIFIED, NULL);
+        if (cpu == 0 && ((port >= 0x48 && port <= 0x4B) || port == 0x61)) {
+            return address_space_ldub(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+        if (cpu >= 1 && cpu < s->num_cpus) {
+            SysproLocalPic *p = &s->ap_pic[cpu];
+            if (port == 0x20) {
+                return p->read_isr_m ? (p->isr & 0xFF) : (p->irr & 0xFF);
+            }
+            if (port == 0x21) {
+                return p->imr & 0xFF;
+            }
+            if (port == 0xA0) {
+                return p->read_isr_s ? (p->isr >> 8) : (p->irr >> 8);
+            }
+            if (port == 0xA1) {
+                return p->imr >> 8;
+            }
         }
         return 0xFF;
     }
@@ -810,35 +896,39 @@ static const MemoryRegionOps syspro_triflex_proxy_ops = {
 static uint64_t syspro_triflex_dist_read(void *opaque, hwaddr addr, unsigned size)
 {
     CompaqSysproState *s = opaque;
+    unsigned cur = current_cpu ? (unsigned)current_cpu->cpu_index : 0;
+    if (cur >= SYSPRO_MAX_CPUS) {
+        cur = 0;
+    }
     if (addr == 0x18) {
         /* 0x0CC8 read: returns IPI pending bit 0 (PROLIANT.PSD) & acks CPU 0 IRQ 13 (HALSP.DLL) */
-        unsigned cur = current_cpu ? (unsigned)current_cpu->cpu_index : 0;
-        uint8_t pend = (cur < SYSPRO_MAX_CPUS) ? s->ipi_pending[cur] : 0;
+        uint8_t pend = s->ipi_pending[cur];
         if (cur == 0) {
             qemu_set_irq(s->irq13, 0);
         }
-        return (s->dist_regs[addr] & 0xFE) | (pend ? 1 : 0);
+        return (s->dist_regs[cur][addr] & 0xFE) | (pend ? 1 : 0);
     }
-    return addr < sizeof(s->dist_regs) ? s->dist_regs[addr] : 0;
+    return addr < 0x20 ? s->dist_regs[cur][addr] : 0;
 }
 
 static void syspro_triflex_dist_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     CompaqSysproState *s = opaque;
+    unsigned cur = current_cpu ? (unsigned)current_cpu->cpu_index : 0;
+    if (cur >= SYSPRO_MAX_CPUS) {
+        cur = 0;
+    }
     if (addr == 0x18) {
         /* 0x0CC8 write bit 1 (0x02): clear calling CPU's pending IPI (OS/2 PROLIANT.PSD _EndIPI) */
-        unsigned cur = current_cpu ? (unsigned)current_cpu->cpu_index : 0;
         if (val & 0x02) {
-            if (cur < SYSPRO_MAX_CPUS) {
-                s->ipi_pending[cur] = 0;
-            }
+            s->ipi_pending[cur] = 0;
             if (cur == 0) {
                 qemu_set_irq(s->irq13, 0);
             }
         }
     }
-    if (addr < sizeof(s->dist_regs)) {
-        s->dist_regs[addr] = (uint8_t)val;
+    if (addr < 0x20) {
+        s->dist_regs[cur][addr] = (uint8_t)val;
     }
 }
 
@@ -889,6 +979,9 @@ static void compaq_syspro_reset(DeviceState *dev)
     s->p2_ipi_vec = 0x3D;
     s->p2_ipi_in_service = false;
     s->triflex_mode = 0;
+    s->cfg_0c6d = 0x14; /* !CPQ1509/1519/1529.CFG default rrr101rr */
+    memset(s->cfg_0c94, 0, sizeof(s->cfg_0c94));
+    s->cfg_0c94[0] = 0x03; /* 0x0C94 default from ProLiant CFGs */
     s->proxy_cpu = 0;
     s->proxy_port = 0;
     memset(s->dist_regs, 0, sizeof(s->dist_regs));
@@ -931,9 +1024,52 @@ static void compaq_syspro_realize(DeviceState *dev, Error **errp)
     CompaqSysproState *s = COMPAQ_SYSPRO(dev);
     ISADevice *isadev = ISA_DEVICE(dev);
 
-    s->is_smp = (s->mode_str && g_ascii_strcasecmp(s->mode_str, "smp") == 0);
     if (s->num_cpus < 1) {
         s->num_cpus = 2;
+    }
+    if (s->model_str && *s->model_str) {
+        if (g_ascii_strcasecmp(s->model_str, "systempro") == 0) {
+            s->is_smp = false;
+            s->eisa_id2 = 0x01;
+            s->eisa_id3 = 0x01;
+            s->model_name = "SystemPro AMP (CPQ0101+CPQ5900)";
+        } else if (g_ascii_strcasecmp(s->model_str, "systempro-xl") == 0) {
+            s->is_smp = true;
+            s->eisa_id2 = 0x15;
+            s->eisa_id3 = 0x01;
+            s->model_name = "SystemPro/XL (CPQ1501)";
+        } else if (g_ascii_strcasecmp(s->model_str, "proliant-2000") == 0) {
+            s->is_smp = true;
+            s->eisa_id2 = 0x15;
+            s->eisa_id3 = 0x19;
+            s->model_name = "ProLiant 2000 (CPQ1519)";
+        } else if (g_ascii_strcasecmp(s->model_str, "proliant-4000") == 0) {
+            s->is_smp = true;
+            s->eisa_id2 = 0x15;
+            s->eisa_id3 = 0x09;
+            s->model_name = "ProLiant 4000 (CPQ1509)";
+        } else if (g_ascii_strcasecmp(s->model_str, "proliant-4500") == 0) {
+            s->is_smp = true;
+            s->eisa_id2 = 0x15;
+            s->eisa_id3 = 0x29;
+            s->model_name = "ProLiant 4500 (CPQ1529)";
+        } else {
+            s->is_smp = true;
+            s->eisa_id2 = 0x15;
+            s->eisa_id3 = (s->num_cpus > 2) ? 0x09 : 0x01;
+            s->model_name = (s->num_cpus > 2) ? "ProLiant 4000 (CPQ1509)" : "SystemPro/XL (CPQ1501)";
+        }
+    } else {
+        s->is_smp = (s->mode_str && g_ascii_strcasecmp(s->mode_str, "smp") == 0);
+        if (!s->is_smp) {
+            s->eisa_id2 = 0x01;
+            s->eisa_id3 = 0x01;
+            s->model_name = "SystemPro AMP (CPQ0101+CPQ5900)";
+        } else {
+            s->eisa_id2 = 0x15;
+            s->eisa_id3 = (s->num_cpus > 2) ? 0x09 : 0x01;
+            s->model_name = (s->num_cpus > 2) ? "ProLiant 4000 (CPQ1509)" : "SystemPro/XL (CPQ1501)";
+        }
     }
     if (!s->is_smp && s->num_cpus > 2) {
         s->num_cpus = 2; /* Original SystemPro AMP is 2-way (P1 + P2) */
@@ -991,6 +1127,10 @@ static void compaq_syspro_realize(DeviceState *dev, Error **errp)
                               "syspro-triflex-mode", 1);
         isa_register_ioport(isadev, &s->triflex_mode_io, 0x0C67);
 
+        memory_region_init_io(&s->triflex_cfg6d_io, OBJECT(dev), &syspro_cfg6d_ops, s,
+                              "syspro-triflex-cfg6d", 1);
+        isa_register_ioport(isadev, &s->triflex_cfg6d_io, 0x0C6D);
+
         memory_region_init_io(&s->triflex_cpuid_io, OBJECT(dev), &syspro_triflex_cpuid_ops, s,
                               "syspro-triflex-cpuid", 2);
         isa_register_ioport(isadev, &s->triflex_cpuid_io, 0x0C70);
@@ -998,6 +1138,10 @@ static void compaq_syspro_realize(DeviceState *dev, Error **errp)
         memory_region_init_io(&s->triflex_proxy_io, OBJECT(dev), &syspro_triflex_proxy_ops, s,
                               "syspro-triflex-proxy", 4);
         isa_register_ioport(isadev, &s->triflex_proxy_io, 0x0C74);
+
+        memory_region_init_io(&s->triflex_cfg94_io, OBJECT(dev), &syspro_cfg94_ops, s,
+                              "syspro-triflex-cfg94", 5);
+        isa_register_ioport(isadev, &s->triflex_cfg94_io, 0x0C94);
 
         memory_region_init_io(&s->triflex_dist_io, OBJECT(dev), &syspro_triflex_dist_ops, s,
                               "syspro-triflex-dist", 0x20);
@@ -1015,14 +1159,15 @@ static void compaq_syspro_realize(DeviceState *dev, Error **errp)
     }
 
     compaq_syspro_reset(dev);
-    fprintf(stderr, "[syspro-%s] initialized: EISA=%s cpus=%u\n",
+    fprintf(stderr, "[syspro-%s] initialized: %s cpus=%u\n",
             s->is_smp ? "smp" : "amp",
-            !s->is_smp ? "CPQ0101+CPQ5900" : (s->num_cpus > 2 ? "CPQ1509" : "CPQ1501"),
+            s->model_name,
             s->num_cpus);
 }
 
 static const Property compaq_syspro_properties[] = {
     DEFINE_PROP_STRING("mode", CompaqSysproState, mode_str),
+    DEFINE_PROP_STRING("model", CompaqSysproState, model_str),
     DEFINE_PROP_UINT8("cpus", CompaqSysproState, num_cpus, 2),
 };
 
